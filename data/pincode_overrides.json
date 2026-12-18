@@ -1,0 +1,19 @@
+{
+  "400054": {"lat": 19.0833, "lon": 72.8367, "city": "Mumbai", "state": "Maharashtra"},
+  "400104": {"lat": 19.1663, "lon": 72.8526, "city": "Mumbai", "state": "Maharashtra"},
+  "400064": {"lat": 19.1866, "lon": 72.8480, "city": "Mumbai", "state": "Maharashtra"},
+  "400001": {"lat": 18.9338, "lon": 72.8355, "city": "Mumbai", "state": "Maharashtra"},
+  "110001": {"lat": 28.6328, "lon": 77.2197, "city": "New Delhi", "state": "Delhi"},
+  "122001": {"lat": 28.4595, "lon": 77.0266, "city": "Gurugram", "state": "Haryana"},
+  "201301": {"lat": 28.5706, "lon": 77.3261, "city": "Noida", "state": "Uttar Pradesh"},
+  "560001": {"lat": 12.9779, "lon": 77.5946, "city": "Bengaluru", "state": "Karnataka"},
+  "560103": {"lat": 12.9304, "lon": 77.6784, "city": "Bengaluru", "state": "Karnataka"},
+  "600001": {"lat": 13.0928, "lon": 80.2860, "city": "Chennai", "state": "Tamil Nadu"},
+  "700001": {"lat": 22.5735, "lon": 88.3496, "city": "Kolkata", "state": "West Bengal"},
+  "500081": {"lat": 17.4435, "lon": 78.3772, "city": "Hyderabad", "state": "Telangana"},
+  "411001": {"lat": 18.5158, "lon": 73.8799, "city": "Pune", "state": "Maharashtra"},
+  "380015": {"lat": 23.0301, "lon": 72.5565, "city": "Ahmedabad", "state": "Gujarat"},
+  "302001": {"lat": 26.9124, "lon": 75.8197, "city": "Jaipur", "state": "Rajasthan"},
+  "226001": {"lat": 26.8467, "lon": 80.9462, "city": "Lucknow", "state": "Uttar Pradesh"},
+  "682001": {"lat": 9.9312, "lon": 76.2673, "city": "Kochi", "state": "Kerala"}
+}

@@ -1,0 +1,61 @@
+name: Blinkit Cloud Radar
+
+on:
+  workflow_dispatch:        # Triggered every 15 min by EC2 timer or manual run
+
+concurrency:
+  group: blinkit-cloud-radar
+  cancel-in-progress: false
+
+jobs:
+  scrape-and-sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Cache Camoufox Browser
+        id: camoufox-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/camoufox
+          key: camoufox-${{ runner.os }}-v1
+
+      - name: Install Dependencies
+        run: |
+          sudo apt-get update && sudo apt-get install -y xvfb
+          pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install scrapling "camoufox[geoip]"
+          if [ "${{ steps.camoufox-cache.outputs.cache-hit }}" != "true" ]; then
+            python -m camoufox fetch
+          fi
+
+      - name: Setup SSH Key & Tunnel
+        env:
+          EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+        run: |
+          mkdir -p ~/.ssh
+          echo "$EC2_SSH_KEY" > ~/.ssh/ec2_key.pem
+          chmod 600 ~/.ssh/ec2_key.pem
+          ssh -o StrictHostKeyChecking=no -i ~/.ssh/ec2_key.pem -L 40000:127.0.0.1:40000 -N -f "$EC2_HOST"
+
+      - name: Run Scraper & Sync
+        env:
+          PYTHONUNBUFFERED: "1"
+          PYTHONPATH: .
+          ENV_FILE: .env.blinkit
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          SSH_KEY_PATH: ~/.ssh/ec2_key.pem
+          TELEGRAM_BOT_TOKEN: ${{ secrets.BLINKIT_BOT_TOKEN }}
+        run: |
+          python scripts/scrape_and_sync_blinkit.py

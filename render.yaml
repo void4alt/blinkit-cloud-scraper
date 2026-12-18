@@ -1,0 +1,6 @@
+services:
+  - type: worker
+    name: hotwheels-radar
+    runtime: docker
+    dockerfilePath: Dockerfile
+    autoDeploy: true

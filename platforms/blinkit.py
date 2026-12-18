@@ -1,0 +1,1081 @@
+"""Blinkit connector.
+
+Blinkit's own web client calls a JSON search endpoint. That endpoint is not a
+public, documented API; it is unauthenticated but tied to a delivery outlet
+(lat/lon + cookies). We use it politely, with a real browser UA, and we never
+invent availability if it fails. If Blinkit changes the endpoint, this module
+raises PlatformError and the rest of the radar keeps running.
+
+To improve reliability, set BLINKIT_COOKIES from a logged-in blinkit.com
+session in a serviceable area (see README).
+"""
+from __future__ import annotations
+
+import asyncio
+import os
+import re
+import sys
+import uuid
+from typing import Any, Iterator
+
+from config import Settings
+from platforms.base import Location, PlatformConnector, ProductResult, ScanContext
+from scanner.availability import (
+    absolute_url,
+    as_bool,
+    clean_title,
+    first_price,
+)
+from utils.errors import PlatformUnavailable
+from utils.helpers import parse_cookie_header, parse_price, request_json, slugify, url_query
+
+SEARCH_URLS = (
+    "https://blinkit.com/v6/search/products",
+    "https://blinkit.com/v1/layout/search",
+)
+BASE = "https://blinkit.com"
+CANDIDATE_KEYS = {"products", "items", "snippets", "objects", "data", "response", "results"}
+_SCRAPLING_SEMAPHORE = asyncio.Semaphore(1)
+_FIRECRAWL_SEMAPHORE = asyncio.Semaphore(1)
+_LAST_FIRECRAWL_CALL = 0.0
+
+_NEGATIVE_STOCK_RE = re.compile(
+    r"(?:back[\s_-]*soon|coming[\s_-]*soon|out[\s_-]*of[\s_-]*stock|"
+    r"sold[\s_-]*out|currently[\s_-]*unavailable|unavailable|"
+    r"notify(?:me|[\s_-]*me|\b)|restocking|(?:^|[^a-z])oos(?:[^a-z]|$)|"
+    r"not[\s_-]*available|unserviceable|disabled)",
+    re.I,
+)
+_POSITIVE_ATC_RE = re.compile(
+    r"(?:\badd\b|add[\s_-]*to[\s_-]*cart|increment[\s_-]*cart[\s_-]*item|\batc\b)",
+    re.I,
+)
+_ATC_DICT_KEYS = {"increment_cart_item", "add_to_cart", "atc", "add"}
+_HTML_OOS_RE = re.compile(
+    r"out of stock|sold out|back soon|coming soon|currently unavailable|"
+    r"unavailable|notify me|\bnotify\b|restocking",
+    re.I,
+)
+_HTML_ADD_RE = re.compile(r"\bADD\b", re.I)
+_HTML_EXACT_ADD_RE = re.compile(r"(?:ADD|ADD\s+TO\s+CART)(?:\s*\+)?", re.I)
+
+_NEG_BOOL_KEYS = (
+    "is_sold_out",
+    "isSoldOut",
+    "sold_out",
+    "soldOut",
+    "out_of_stock",
+    "outOfStock",
+    "is_out_of_stock",
+    "isOutOfStock",
+    "oos",
+    "is_oos",
+    "disabled",
+    "is_disabled",
+    "isDisabled",
+    "notify_me",
+    "is_notify_me",
+    "isNotifyMe",
+    "coming_soon",
+    "is_coming_soon",
+    "back_soon",
+    "is_back_soon",
+)
+_STRICT_POS_BOOL_KEYS = (
+    "in_stock",
+    "inStock",
+    "isInStockAndReturnable",
+    "is_in_stock",
+    "can_add_to_cart",
+    "is_buyable",
+    "buyable",
+)
+_ALL_POS_BOOL_KEYS = _STRICT_POS_BOOL_KEYS + (
+    "available",
+    "is_available",
+    "isAvailable",
+    "isServiceable",
+)
+_INVENTORY_KEYS = (
+    "inventory",
+    "stock",
+    "available_quantity",
+    "availableQuantity",
+    "inventory_count",
+    "stock_count",
+    "quantity",
+    "qty",
+)
+_SIGNAL_FIELDS = (
+    "meta",
+    "inventory",
+    "stock",
+    "product_state",
+    "state",
+    "item_state",
+    "status",
+    "availability",
+    "availability_info",
+    "availability_status",
+    "availability_text",
+    "stock_status",
+    "stockStatus",
+    "stock_info",
+    "inventory_info",
+    "inventory_status",
+    "cta",
+    "cta_data",
+    "cta_button",
+    "atc_button",
+    "button",
+    "atc_action",
+    "click_action",
+    "cta_action",
+    "action",
+    "actions",
+    "badge",
+    "badges",
+    "product_badges",
+    "overlay",
+    "overlay_badges",
+    "overlay_text",
+    "tag",
+    "tags",
+    "eta_tag",
+    "label",
+    "labels",
+    "ribbon",
+    "pill",
+    "pills",
+    "banner",
+    "subtitle",
+    "button_text",
+)
+_CTA_FIELDS = ("cta", "atc_action", "atc_button", "cta_button")
+_NESTED_STOCK_KEYS = (
+    "meta",
+    "inventory",
+    "stock",
+    "inventory_info",
+    "stock_info",
+    "availability",
+    "availability_info",
+)
+_SKIP_TEXT_KEYS = {"color", "bg_color", "text_color", "border_color", "font"}
+_DORMANT_SIGNAL_KEYS = {
+    "notify_me_data",
+    "disabled_text",
+    "oos_text",
+    "secondary_cta",
+    "variant_info",
+    "buttons",
+    "offer_tag",
+    "subtext",
+}
+_SKIP_NEGATIVE_KEYS = _SKIP_TEXT_KEYS | _DORMANT_SIGNAL_KEYS
+
+
+def _parse_numeric(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        s = value.strip()
+        if re.fullmatch(r"-?\d+(?:\.\d+)?", s):
+            try:
+                return float(s)
+            except ValueError:
+                return None
+    return None
+
+
+def _iter_strings(value: Any, depth: int = 0) -> Iterator[str]:
+    if depth > 6 or value is None:
+        return
+    if isinstance(value, str):
+        s = value.strip()
+        if s:
+            yield s
+    elif isinstance(value, dict):
+        for k, v in value.items():
+            if str(k) in _SKIP_NEGATIVE_KEYS:
+                continue
+            yield from _iter_strings(v, depth + 1)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _iter_strings(item, depth + 1)
+
+
+def _has_negative_text(value: Any) -> bool:
+    return any(_NEGATIVE_STOCK_RE.search(text) for text in _iter_strings(value))
+
+
+def _has_atc_signal(value: Any, depth: int = 0) -> bool:
+    if depth > 6 or value is None:
+        return False
+    if isinstance(value, str):
+        return bool(_POSITIVE_ATC_RE.search(value))
+    if isinstance(value, dict):
+        for k, v in value.items():
+            k_str = str(k)
+            if k_str in _SKIP_TEXT_KEYS:
+                continue
+            if k_str.lower() in _ATC_DICT_KEYS and v:
+                return True
+            if _has_atc_signal(v, depth + 1):
+                return True
+        return False
+    if isinstance(value, list):
+        return any(_has_atc_signal(item, depth + 1) for item in value)
+    return False
+
+
+def _collect_containers(node: dict[str, Any], keys: tuple[str, ...]) -> list[dict[str, Any]]:
+    containers: list[dict[str, Any]] = [node]
+    for key in keys:
+        nested = node.get(key)
+        if isinstance(nested, dict):
+            containers.append(nested)
+            if key == "meta":
+                for sub_key in _NESTED_STOCK_KEYS[1:]:
+                    sub = nested.get(sub_key)
+                    if isinstance(sub, dict):
+                        containers.append(sub)
+    return containers
+
+
+def _inspect_node_flags(node: dict[str, Any]) -> tuple[bool, bool, str | None]:
+    """Return (explicit_oos, has_positive_inventory, reason) from bool/inventory fields."""
+    containers = _collect_containers(node, _NESTED_STOCK_KEYS + _CTA_FIELDS)
+
+    has_positive_inventory = False
+    for container in containers:
+        for k in _NEG_BOOL_KEYS:
+            if k in container and as_bool(container.get(k)) is True:
+                return True, False, f"explicit_oos:{k}"
+        for k in _ALL_POS_BOOL_KEYS:
+            if k in container and as_bool(container.get(k)) is False:
+                return True, False, f"explicit_oos:{k}"
+        for k in _INVENTORY_KEYS:
+            if k in container:
+                num = _parse_numeric(container.get(k))
+                if num is not None:
+                    if num <= 0:
+                        return True, False, f"explicit_oos:{k}"
+                    has_positive_inventory = True
+    return False, has_positive_inventory, None
+
+
+def _blinkit_availability(node: dict[str, Any]) -> tuple[bool, str]:
+    """Strictly determine Blinkit product availability.
+
+    Back Soon / Coming Soon / Notify Me / Out of Stock / Unavailable / missing
+    Add-to-Cart MUST never be marked available=True.
+    """
+    explicit_oos, has_positive_inventory, reason = _inspect_node_flags(node)
+    if explicit_oos:
+        return False, reason or "explicit_oos"
+
+    for field in _SIGNAL_FIELDS:
+        if field in node and _has_negative_text(node.get(field)):
+            return False, f"explicit_oos:{field}"
+
+    active_ctas = [(k, node.get(k)) for k in _CTA_FIELDS if node.get(k) is not None]
+    if active_ctas:
+        if any(_has_negative_text(val) for _, val in active_ctas):
+            return False, "explicit_oos:cta"
+        if any(_has_atc_signal(val) for _, val in active_ctas):
+            return True, "blinkit_atc"
+        return False, "no_atc_signal"
+
+    stock_containers = _collect_containers(node, _NESTED_STOCK_KEYS)
+    for container in stock_containers:
+        state = str(container.get("product_state") or container.get("state") or "").strip().lower()
+        if state in {"available", "in_stock", "instock"}:
+            return True, "product_state"
+    if has_positive_inventory:
+        return True, "inventory"
+
+    for container in stock_containers:
+        for k in _STRICT_POS_BOOL_KEYS:
+            if k in container and as_bool(container.get(k)) is True:
+                return True, k
+        stock_status = container.get("stock_status") or container.get("stockStatus")
+        if stock_status is not None and as_bool(stock_status) is True:
+            return True, "stock_status"
+
+    return False, "no_stock_signal"
+
+
+def _is_html_el_disabled(el: Any, root: Any) -> bool:
+    cur = el
+    while cur is not None:
+        if hasattr(cur, "has_attr") and (
+            cur.has_attr("disabled")
+            or str(cur.get("aria-disabled", "")).strip().lower() == "true"
+        ):
+            return True
+        if cur is root:
+            break
+        cur = getattr(cur, "parent", None)
+    return False
+
+
+def _html_card_available(card_el: Any) -> bool:
+    """Return True only when an HTML card has an explicit ADD CTA and no OOS/Back-Soon text."""
+    text = card_el.get_text(" ", strip=True)
+    if _HTML_OOS_RE.search(text):
+        return False
+    for btn in card_el.find_all(
+        lambda tag: tag.name == "button" or tag.get("role") == "button"
+    ):
+        if _is_html_el_disabled(btn, card_el):
+            continue
+        btn_text = btn.get_text(" ", strip=True)
+        if (
+            btn_text
+            and len(btn_text) <= 24
+            and _HTML_ADD_RE.search(btn_text)
+            and not _HTML_OOS_RE.search(btn_text)
+        ):
+            return True
+    for el in card_el.find_all(["div", "span"]):
+        if _is_html_el_disabled(el, card_el) or el.find(["div", "button"]):
+            continue
+        el_text = el.get_text(" ", strip=True)
+        if _HTML_EXACT_ADD_RE.fullmatch(el_text):
+            return True
+    return False
+
+
+class BlinkitConnector(PlatformConnector):
+    key = "blinkit"
+    label = "Blinkit"
+    status = "beta"
+    requires_coords = True
+    notes = (
+        "Unofficial blinkit.com JSON search endpoint. Needs lat/lon and usually an "
+        "outlet cookie for accurate per-PIN stock. Verify before trusting alerts."
+    )
+
+    def __init__(self, settings: Settings) -> None:
+        super().__init__(settings)
+        self._device_id = str(uuid.uuid4())
+        self._cookies = parse_cookie_header(settings.blinkit_cookies)
+        self.last_scrape_authoritative: bool = False
+
+    @property
+    def search_url(self) -> str:
+        return f"{BASE}/s/?q={url_query('hot wheels')}"
+
+    def _headers(self, location: Location) -> dict[str, str]:
+        headers = {
+            "accept": "application/json, text/plain, */*",
+            "accept-language": "en-IN,en;q=0.9",
+            "app_version": "3020000",
+            "device_id": self._device_id,
+            "lat": f"{location.lat}",
+            "lon": f"{location.lon}",
+            "user-agent": self.settings.http_user_agent,
+            "referer": f"{BASE}/s/?q=hot%20wheels",
+            "origin": BASE,
+        }
+        return headers
+
+    def _cookie_jar(self, location: Location) -> dict[str, str]:
+        jar = dict(self._cookies)
+        jar.setdefault("gr_1_lat", str(location.lat))
+        jar.setdefault("gr_1_lon", str(location.lon))
+        if location.city:
+            jar.setdefault("gr_1_locality", location.city)
+        return jar
+
+    async def search(
+        self, query: str, location: Location, ctx: ScanContext
+    ) -> list[ProductResult]:
+        if getattr(self.settings, "blinkit_use_scrapling", True):
+            try:
+                products = await self._search_scrapling(query, location)
+                self.mark_ok()
+                return products
+            except Exception as exc:
+                self.logger.warning("scrapling blinkit search failed: %s; falling back", exc)
+
+        if self.settings.scrapingdog_api_key:
+            try:
+                params: dict[str, str] = {
+                    "api_key": self.settings.scrapingdog_api_key,
+                    "query": query,
+                    "pincode": location.pincode,
+                }
+                if location.has_coords:
+                    params["lat"] = f"{location.lat}"
+                    params["lon"] = f"{location.lon}"
+                payload = await request_json(
+                    ctx.client,
+                    "GET",
+                    "https://api.scrapingdog.com/blinkit/search",
+                    platform=self.key,
+                    limiter=ctx.limiter,
+                    retries=self.settings.http_retries,
+                    backoff_base=self.settings.backoff_base,
+                    params=params,
+                )
+                products = list(self._parse(payload, location))
+                self.mark_ok()
+                return products
+            except Exception as exc:
+                self.logger.warning("scrapingdog blinkit failed: %s; falling back to direct", exc)
+
+        if not location.has_coords:
+            raise PlatformUnavailable(
+                f"Blinkit needs coordinates for PIN {location.pincode}; "
+                "add data/pincode_overrides.json entry or enable geocoding."
+            )
+        headers = self._headers(location)
+        cookies = self._cookie_jar(location)
+        payload: Any | None = None
+        last_error: Exception | None = None
+        for url in SEARCH_URLS:
+            try:
+                payload = await request_json(
+                    ctx.client,
+                    "GET",
+                    url,
+                    platform=self.key,
+                    limiter=ctx.limiter,
+                    retries=self.settings.http_retries,
+                    backoff_base=self.settings.backoff_base,
+                    headers=headers,
+                    cookies=cookies,
+                    params={"q": query},
+                )
+                break
+            except Exception as exc:  # endpoint shape changed -> try the fallback
+                last_error = exc
+                self.logger.debug("blinkit endpoint %s failed: %s", url, exc)
+        if payload is None:
+            self.mark_error(str(last_error))
+            raise PlatformUnavailable(str(last_error) if last_error else "blinkit failed")
+
+        products = list(self._parse(payload, location))
+        self.mark_ok()
+        return products
+
+    async def _search_firecrawl(
+        self, query: str, location: Location, ctx: ScanContext
+    ) -> list[ProductResult]:
+        import re
+        from bs4 import BeautifulSoup
+        from scanner.product_matcher import is_hot_wheels
+
+        cookies = f"gr_1_lat={location.lat}; gr_1_lon={location.lon};"
+        if location.city:
+            cookies += f" gr_1_locality={location.city};"
+
+        headers = {
+            "Authorization": f"Bearer {self.settings.firecrawl_api_key}",
+            "Content-Type": "application/json",
+        }
+        body = {
+            "url": f"{BASE}/s/?q={url_query(query)}",
+            "formats": ["html"],
+            "waitFor": 3000,
+            "timeout": 60000,
+            "headers": {
+                "Cookie": cookies,
+                "lat": str(location.lat),
+                "lon": str(location.lon),
+            },
+        }
+
+        import time
+        global _LAST_FIRECRAWL_CALL
+
+        async with _FIRECRAWL_SEMAPHORE:
+            now = time.monotonic()
+            elapsed = now - _LAST_FIRECRAWL_CALL
+            if elapsed < 6.5:
+                await asyncio.sleep(6.5 - elapsed)
+            _LAST_FIRECRAWL_CALL = time.monotonic()
+
+            resp = None
+            for attempt in range(2):
+                resp = await ctx.client.post(
+                    "https://api.firecrawl.dev/v1/scrape",
+                    json=body,
+                    headers=headers,
+                    timeout=65.0,
+                )
+                if resp.status_code == 429:
+                    retry_after = 8.0
+                    try:
+                        retry_after = float(resp.json().get("retry_after_seconds", 8.0))
+                    except Exception:
+                        pass
+                    if attempt == 0:
+                        self.logger.info("Firecrawl 429 rate limit hit, backing off %.1fs...", retry_after)
+                        await asyncio.sleep(retry_after + 1.0)
+                        _LAST_FIRECRAWL_CALL = time.monotonic()
+                        continue
+                    else:
+                        raise PlatformUnavailable("Firecrawl rate limit exceeded (HTTP 429)")
+
+                if resp.status_code != 200:
+                    err_text = resp.text
+                    if "credit" in err_text.lower() or resp.status_code == 402:
+                        msg = f"Firecrawl: credits exhausted ({resp.status_code})"
+                        self.mark_error(msg)
+                        raise PlatformUnavailable(msg)
+                    raise PlatformUnavailable(f"Firecrawl HTTP {resp.status_code}: {err_text[:200]}")
+                break
+
+        if resp is None:
+            return []
+
+        data = resp.json()
+        html = data.get("data", {}).get("html", "")
+        if not html:
+            return []
+
+        soup = BeautifulSoup(html, "html.parser")
+        results: list[ProductResult] = []
+        seen: set[str] = set()
+
+        # 1. Parse modern Blinkit numeric-id product cards (id="1404255")
+        cards = soup.find_all(id=re.compile(r"^\d+$"))
+        for c in cards:
+            pid = str(c.get("id") or "").strip()
+            if not pid or pid in seen:
+                continue
+            seen.add(pid)
+
+            text = c.get_text(" | ", strip=True)
+            title = None
+            for d in c.find_all(["div", "span"]):
+                if d.find("div"):
+                    continue
+                t = d.get_text(strip=True)
+                if is_hot_wheels(t) and not t.lower().startswith("showing") and len(t) > 10:
+                    title = clean_title(t)
+                    break
+            if not title:
+                continue
+
+            m_p = re.search(r"₹\s*([0-9,]+)", text)
+            price = float(m_p.group(1).replace(",", "")) if m_p else 179.0
+            avail = _html_card_available(c)
+            slug = slugify(title)
+            full_url = f"{BASE}/prn/{slug}/prid/{pid}"
+
+            img_elem = c.find("img")
+            img_url = img_elem.get("src") if img_elem else None
+
+            results.append(
+                ProductResult(
+                    platform=self.key,
+                    product_id=pid,
+                    title=title,
+                    price=price,
+                    mrp=price,
+                    available=avail,
+                    url=full_url,
+                    search_url=f"{BASE}/s/?q=hot+wheels",
+                    url_verified=True,
+                    image_url=img_url,
+                )
+            )
+
+        # 2. Fallback to anchor tags if no numeric-id cards matched
+        if not results:
+            links = soup.find_all("a", href=re.compile(r"/prn/|/prid/"))
+            for a in links:
+                href = a.get("href", "")
+                m_id = re.search(r"prid/(\d+)", href)
+                product_id = m_id.group(1) if m_id else href
+                if product_id in seen:
+                    continue
+                seen.add(product_id)
+
+                title_elem = a.find(class_=re.compile(r"tw-line-clamp|title", re.I)) or a.find("div")
+                title = clean_title(title_elem.get_text(strip=True) if title_elem else a.get_text(strip=True))
+                if not is_hot_wheels(title):
+                    continue
+
+                text = a.get_text()
+                m_price = re.search(r"₹\s*([0-9,]+)", text)
+                price = float(m_price.group(1).replace(",", "")) if m_price else 179.0
+
+                avail = _html_card_available(a)
+                full_url = f"{BASE}{href}" if href.startswith("/") else href
+
+                img_elem = a.find("img")
+                img_url = img_elem.get("src") if img_elem else None
+
+                results.append(
+                    ProductResult(
+                        platform=self.key,
+                        product_id=str(product_id),
+                        title=title,
+                        price=price,
+                        mrp=price,
+                        available=avail,
+                        url=full_url,
+                        search_url=f"{BASE}/s/?q=hot+wheels",
+                        url_verified=True,
+                        image_url=img_url,
+                    )
+                )
+
+        if results:
+            self.mark_ok()
+        return results
+
+    async def _search_scrapling(
+        self, query: str, location: Location
+    ) -> list[ProductResult]:
+        try:
+            from scrapling import StealthyFetcher
+            from scrapling.engines.camo import CamoufoxEngine
+            if not getattr(CamoufoxEngine, "_allow_webgl_patched", False):
+                _orig_get_opts = CamoufoxEngine._get_camoufox_options
+
+                def _patched_get_opts(engine_self: Any) -> dict[str, Any]:
+                    opts = _orig_get_opts(engine_self)
+                    opts.pop("allow_webgl", None)
+                    return opts
+
+                CamoufoxEngine._get_camoufox_options = _patched_get_opts
+                CamoufoxEngine._allow_webgl_patched = True
+        except ImportError:
+            raise PlatformUnavailable("scrapling is not installed")
+        except Exception:
+            pass
+
+        import json
+        from scanner.product_matcher import is_hot_wheels
+
+        captured_payloads: list[Any] = []
+        raw_items: list[dict[str, Any]] = []
+        cf_blocked = False
+        has_search_json = False
+        self.last_scrape_authoritative = False
+
+        async def solve_cf_turnstile(page: Any) -> bool:
+            try:
+                for idx, f in enumerate(page.frames):
+                    for sel in ['input[type="checkbox"]', '.ctp-checkbox-label', 'span.mark', '#challenge-stage', 'div.cb-c']:
+                        loc = f.locator(sel)
+                        if await loc.count() > 0:
+                            print(f"🎯 Found {sel} in frame {idx} (url={f.url})! Clicking...")
+                            try:
+                                await loc.first.click(timeout=3000)
+                                print("Clicked Turnstile checkbox!")
+                                return True
+                            except Exception as e:
+                                print(f"Click failed on {sel}: {e}")
+
+                # Bounding box click on visible Turnstile iframes
+                for iframe in await page.locator('iframe').all():
+                    try:
+                        box = await iframe.bounding_box()
+                        if box and box['width'] > 50 and box['height'] > 25:
+                            click_x = box["x"] + min(28, box["width"] / 4)
+                            click_y = box["y"] + box["height"] / 2
+                            print(f"🎯 Clicking Turnstile iframe bounding box at ({click_x:.1f}, {click_y:.1f})...")
+                            await page.mouse.click(click_x, click_y)
+                            return True
+                    except Exception:
+                        pass
+            except Exception as exc:
+                print(f"Turnstile solve exception: {exc}")
+            return False
+
+        async def extract_page(page: Any) -> Any:
+            nonlocal cf_blocked, has_search_json
+            # If Cloudflare challenge page is showing, wait and attempt solving Turnstile
+            for attempt in range(15):
+                cur_title = await page.title()
+                if "just a moment" not in cur_title.lower() and "attention required" not in cur_title.lower():
+                    break
+                print(f"⏳ Waiting for Cloudflare challenge to solve ({attempt+1}/15)...")
+                await solve_cf_turnstile(page)
+                await page.wait_for_timeout(1500)
+
+            cur_title = await page.title()
+            if "just a moment" in cur_title.lower() or "attention required" in cur_title.lower():
+                cf_blocked = True
+                print(f"❌ Cloudflare challenge not cleared: title={cur_title}")
+                print(f"Frames: {[f.url for f in page.frames]}")
+                try:
+                    html_snippet = await page.evaluate("() => document.body ? document.body.innerHTML.slice(0, 1000) : ''")
+                    print(f"Challenge body HTML:\n{html_snippet}\n---")
+                except Exception:
+                    pass
+                return page
+
+            if location.has_coords:
+                try:
+                    await page.context.set_geolocation({"latitude": location.lat, "longitude": location.lon})
+                    await page.context.grant_permissions(["geolocation"])
+                except Exception:
+                    pass
+
+                loc_data = json.dumps({
+                    "coords": {
+                        "isDefault": False,
+                        "lat": location.lat,
+                        "lon": location.lon,
+                        "locality": location.city or "India",
+                        "cityName": location.city or "India",
+                    }
+                })
+                try:
+                    await page.evaluate('(data) => { localStorage.setItem("location", data); }', loc_data)
+                except Exception:
+                    pass
+
+                cookies = [
+                    {"name": "gr_1_lat", "value": str(location.lat), "domain": ".blinkit.com", "path": "/"},
+                    {"name": "gr_1_lon", "value": str(location.lon), "domain": ".blinkit.com", "path": "/"},
+                    {"name": "gr_1_locality", "value": location.city or "India", "domain": ".blinkit.com", "path": "/"},
+                ]
+                await page.context.add_cookies(cookies)
+
+            async def on_response(res: Any) -> None:
+                nonlocal has_search_json
+                status = getattr(res, "status", 200)
+                if isinstance(status, int) and not (200 <= status < 300):
+                    return
+                url_lower = (res.url or "").lower()
+                ctype = (res.headers.get("content-type") or "").lower()
+                if ("search" in url_lower or "layout" in url_lower) and "json" in ctype:
+                    try:
+                        captured_payloads.append(await res.json())
+                        if "search" in url_lower:
+                            has_search_json = True
+                    except Exception:
+                        pass
+
+            page.on("response", on_response)
+
+            # Reload to lock in the exact dark-store location for this pincode
+            captured_payloads.clear()
+            has_search_json = False
+            await page.reload()
+            try:
+                await page.wait_for_selector('div.tw-line-clamp-2', timeout=8000)
+            except Exception:
+                pass
+
+            # Scroll down up to 4 times to load all available products (infinite scroll pagination)
+            try:
+                prev_height = await page.evaluate("() => (document.body ? document.body.scrollHeight : 0)")
+            except Exception:
+                prev_height = 0
+            for _ in range(4):
+                try:
+                    await page.evaluate("() => { window.scrollTo(0, document.body.scrollHeight); }")
+                    await page.wait_for_timeout(800)
+                    new_height = await page.evaluate("() => (document.body ? document.body.scrollHeight : 0)")
+                    if new_height <= prev_height:
+                        break
+                    prev_height = new_height
+                except Exception:
+                    break
+
+            if not captured_payloads or not has_search_json:
+                data = await page.evaluate(
+                    """() => {
+                        const titles = Array.from(document.querySelectorAll('div.tw-line-clamp-2'));
+                        const list = [];
+                        const seen = new Set();
+                        for (const t of titles) {
+                            const title = (t.innerText || '').trim();
+                            if (!title || seen.has(title)) continue;
+                            seen.add(title);
+
+                            let prid = null;
+                            let pridEl = null;
+                            let cur = t.parentElement;
+                            while (cur && cur !== document.body) {
+                                const cid = (cur.getAttribute('id') || '').trim();
+                                if (/^\\d+$/.test(cid)) {
+                                    prid = cid;
+                                    pridEl = cur;
+                                    break;
+                                }
+                                if (!pridEl && cur.tagName === 'A') {
+                                    const href = cur.getAttribute('href') || '';
+                                    const hm = href.match(/\\/prid\\/(\\d+)/);
+                                    if (hm) {
+                                        prid = hm[1];
+                                        pridEl = cur;
+                                        break;
+                                    }
+                                }
+                                cur = cur.parentElement;
+                            }
+
+                            let card = pridEl || t.parentElement;
+                            while (
+                                card &&
+                                card.parentElement &&
+                                card.parentElement !== document.body &&
+                                !card.innerText.includes('₹') &&
+                                card.parentElement.querySelectorAll('div.tw-line-clamp-2').length <= 1
+                            ) {
+                                card = card.parentElement;
+                            }
+                            if (!prid && card) {
+                                const link = card.querySelector('a[href*="/prid/"]');
+                                if (link) {
+                                    const hm = (link.getAttribute('href') || '').match(/\\/prid\\/(\\d+)/);
+                                    if (hm) prid = hm[1];
+                                }
+                            }
+
+                            const text = card ? (card.innerText || '') : '';
+                            const m = text.match(/₹\\s*([0-9,]+(?:\\.[0-9]{1,2})?)/);
+                            const parsedPrice = m ? parseFloat(m[1].replace(/,/g, '')) : null;
+                            const price = (parsedPrice !== null && !Number.isNaN(parsedPrice) && parsedPrice > 0) ? parsedPrice : null;
+
+                            let img = null;
+                            if (card) {
+                                const imgs = Array.from(card.querySelectorAll('img')).map(i => i.src);
+                                const prodImg = imgs.find(s => s && !s.includes('eta-icons'));
+                                img = prodImg || (imgs.length ? imgs[0] : null);
+                            }
+                            const isOOS = /out of stock|sold out|coming soon|back soon|currently unavailable|unavailable|notify me|\\bnotify\\b|restocking/i.test(text);
+                            let hasAdd = false;
+                            let ctaText = '';
+                            if (card && !isOOS) {
+                                const isDisabled = (el) => !!(
+                                    el.disabled ||
+                                    el.hasAttribute('disabled') ||
+                                    (el.getAttribute('aria-disabled') || '').toLowerCase() === 'true' ||
+                                    el.closest('[disabled], [aria-disabled="true"], button:disabled')
+                                );
+                                const btns = Array.from(card.querySelectorAll('button, [role="button"]'));
+                                for (const el of btns) {
+                                    if (isDisabled(el)) continue;
+                                    const t = (el.innerText || el.textContent || '').trim();
+                                    if (!t) continue;
+                                    if (/out of stock|sold out|coming soon|back soon|currently unavailable|unavailable|notify|restocking/i.test(t)) {
+                                        ctaText = t;
+                                        hasAdd = false;
+                                        break;
+                                    }
+                                    if (t.length <= 24 && /\\bADD\\b/i.test(t)) {
+                                        ctaText = t;
+                                        hasAdd = true;
+                                        break;
+                                    }
+                                }
+                                if (!hasAdd && !ctaText) {
+                                    const leaves = Array.from(card.querySelectorAll('div, span'));
+                                    for (const el of leaves) {
+                                        if (isDisabled(el) || el.querySelector('div, button')) continue;
+                                        const t = (el.innerText || el.textContent || '').trim();
+                                        if (/^(?:ADD|ADD\\s+TO\\s+CART)(?:\\s*\\+)?$/i.test(t)) {
+                                            ctaText = t;
+                                            hasAdd = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            const avail = !isOOS && hasAdd;
+
+                            list.push({ prid: prid, title: title, price: price, available: avail, cta_text: ctaText, image: img });
+                        }
+                        return list;
+                    }"""
+                )
+                if data and isinstance(data, list):
+                    raw_items.extend(data)
+
+            title_str = await page.title()
+            print(f"DEBUG [{location.pincode}]: url={page.url}, title={title_str}, captured={len(captured_payloads)}, dom_items={len(raw_items)}")
+            if not captured_payloads and not raw_items:
+                try:
+                    snippet = await page.evaluate("() => (document.body ? document.body.innerText.slice(0, 500) : '')")
+                    print(f"DEBUG [{location.pincode}] body snippet:\n{snippet}\n---")
+                except Exception:
+                    pass
+            return page
+
+        url = f"{BASE}/s/?q={url_query(query)}"
+        timeout_ms = max(35000, int(getattr(self.settings, "request_timeout", 35.0) * 1000))
+        headless_mode = "virtual" if sys.platform.startswith("linux") else True
+
+        # Check if local Warp proxy or custom proxy is available
+        proxy_url = os.environ.get("BLINKIT_PROXY")
+        if not proxy_url and sys.platform.startswith("linux"):
+            import socket
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.settimeout(0.5)
+            if sock.connect_ex(("127.0.0.1", 40000)) == 0:
+                proxy_url = "socks5://127.0.0.1:40000"
+            sock.close()
+
+        fetch_kwargs: dict[str, Any] = {
+            "headless": headless_mode,
+            "page_action": extract_page,
+            "timeout": timeout_ms,
+            "disable_resources": False,
+            "humanize": True,
+        }
+        if proxy_url:
+            fetch_kwargs["proxy"] = proxy_url
+            fetch_kwargs["geoip"] = True
+
+        async with _SCRAPLING_SEMAPHORE:
+            response = await StealthyFetcher.async_fetch(url, **fetch_kwargs)
+
+        if getattr(response, "cookies", None) and isinstance(response.cookies, dict):
+            self._cookies.update(response.cookies)
+
+        if cf_blocked or (not captured_payloads and not raw_items):
+            self.last_scrape_authoritative = False
+            raise PlatformUnavailable("blinkit: Cloudflare challenge or empty response")
+
+        results: list[ProductResult] = []
+        seen: set[str] = set()
+
+        if captured_payloads:
+            for payload in captured_payloads:
+                for item in self._parse(payload, location):
+                    if is_hot_wheels(item.title) and item.product_id not in seen:
+                        seen.add(item.product_id)
+                        results.append(item)
+            if results or has_search_json:
+                self.last_scrape_authoritative = True
+                self.mark_ok()
+                return results
+            if not raw_items:
+                self.last_scrape_authoritative = False
+                raise PlatformUnavailable("blinkit: Cloudflare challenge or empty response")
+
+        self.last_scrape_authoritative = False
+        for item in raw_items:
+            title = clean_title(item.get("title", ""))
+            if not title or "showing results for" in title.lower() or not is_hot_wheels(title):
+                continue
+            raw_prid = str(item.get("prid") or "").strip()
+            pid = raw_prid if raw_prid.isdigit() else slugify(title)
+            if pid in seen:
+                continue
+            seen.add(pid)
+            raw_price = item.get("price")
+            price = parse_price(raw_price) if raw_price is not None else None
+            cta_text = str(item.get("cta_text") or "")
+            avail = bool(item.get("available", False)) and not bool(
+                _NEGATIVE_STOCK_RE.search(cta_text)
+            )
+            results.append(
+                ProductResult(
+                    platform=self.key,
+                    product_id=pid,
+                    title=title,
+                    price=price,
+                    available=avail,
+                    url=f"{BASE}/prn/{slugify(title)}/prid/{pid}",
+                    url_verified=raw_prid.isdigit(),
+                    image_url=item.get("image"),
+                    raw=item,
+                )
+            )
+        self.mark_ok()
+        return results
+
+    def _parse(self, payload: Any, location: Location) -> Iterator[ProductResult]:
+        seen: set[str] = set()
+        for node in self._walk(payload):
+            raw_name = (
+                node.get("name")
+                or node.get("product_name")
+                or node.get("display_name")
+                or node.get("title")
+            )
+            if isinstance(raw_name, dict):
+                raw_name = raw_name.get("text") or raw_name.get("title") or ""
+            title = clean_title(str(raw_name or ""))
+            if not title or "showing results for" in title.lower():
+                continue
+
+            identity = node.get("identity")
+            product_id = (
+                (identity if isinstance(identity, (str, int)) else (identity or {}).get("id"))
+                or node.get("product_id")
+                or node.get("id")
+                or node.get("prid")
+                or node.get("productId")
+            )
+            if not product_id:
+                continue
+            product_id = str(product_id).strip()
+            if not product_id or product_id in seen:
+                continue
+            seen.add(product_id)
+
+            price_node = dict(node)
+            for k in ("price", "discounted_price", "offer_price", "selling_price", "normal_price", "mrp"):
+                v = price_node.get(k)
+                if isinstance(v, dict):
+                    price_node[k] = v.get("text") or v.get("value")
+            price = first_price(
+                price_node,
+                ("price", "discounted_price", "offer_price", "selling_price", "normal_price", "mrp"),
+            )
+            mrp = first_price(price_node, ("mrp", "maximum_retail_price", "strike_off_price"))
+            # Strict stock & availability check for Blinkit:
+            available, source = _blinkit_availability(node)
+
+            url = None
+            share_url = node.get("share_url") or node.get("url")
+            if isinstance(share_url, str) and (
+                share_url.startswith("http://")
+                or share_url.startswith("https://")
+                or share_url.startswith("/")
+            ):
+                url = absolute_url(share_url, BASE)
+            if not url:
+                url = f"{BASE}/prn/{slugify(title)}/prid/{product_id}"
+
+            img_val = node.get("image_url") or node.get("image") or node.get("imageUrl")
+            if isinstance(img_val, dict):
+                img_val = img_val.get("url") or img_val.get("src")
+            image = absolute_url(img_val, BASE)
+
+            yield ProductResult(
+                platform=self.key,
+                product_id=product_id,
+                title=title,
+                price=price,
+                mrp=mrp,
+                image_url=image,
+                url=url,
+                search_url=f"{BASE}/s/?q={url_query('hot wheels')}",
+                url_verified=True,
+                available=available,
+                availability_source=source,
+                raw={"pin": location.pincode},
+            )
+
+    def _walk(self, node: Any, depth: int = 0) -> Iterator[dict[str, Any]]:
+        if depth > 8:
+            return
+        if isinstance(node, dict):
+            if "name" in node and any(
+                key in node
+                for key in ("price", "mrp", "id", "product_id", "prid", "inventory", "identity", "normal_price")
+            ):
+                yield node
+            for key, value in node.items():
+                if key in CANDIDATE_KEYS:
+                    yield from self._walk(value, depth + 1)
+        elif isinstance(node, list):
+            for entry in node:
+                yield from self._walk(entry, depth + 1)
