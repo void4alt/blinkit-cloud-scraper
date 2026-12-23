@@ -1019,7 +1019,9 @@ class BlinkitConnector(PlatformConnector):
         headless_mode = "virtual" if sys.platform.startswith("linux") else True
 
         proxy_url = os.environ.get("BLINKIT_PROXY")
-        if not proxy_url and sys.platform.startswith("linux"):
+        if proxy_url and proxy_url.strip().lower() in {"none", "direct", "off"}:
+            proxy_url = ""
+        elif not proxy_url and sys.platform.startswith("linux"):
             import socket
             sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             sock.settimeout(0.5)
