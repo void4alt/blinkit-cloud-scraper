@@ -32,13 +32,26 @@ jobs:
           key: camoufox-${{ runner.os }}-v2
 
       - name: Install Dependencies
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           sudo apt-get update && sudo apt-get install -y xvfb
           pip install --upgrade pip
           pip install -r requirements.txt
           pip install scrapling "camoufox[geoip]"
           if [ "${{ steps.camoufox-cache.outputs.cache-hit }}" != "true" ]; then
-            python -m camoufox fetch
+            python -c '
+          import os, sys, runpy, requests
+          tok = os.environ.get("GITHUB_TOKEN")
+          orig = requests.Session.request
+          def patched(self, method, url, **kw):
+              if tok and "api.github.com" in str(url):
+                  kw.setdefault("headers", {})["Authorization"] = f"Bearer {tok}"
+              return orig(self, method, url, **kw)
+          requests.Session.request = patched
+          sys.argv = ["camoufox", "fetch"]
+          runpy.run_module("camoufox", run_name="__main__")
+          '
           fi
 
       - name: Setup SSH Key & Tunnel
