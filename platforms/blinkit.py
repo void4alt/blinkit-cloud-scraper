@@ -867,6 +867,13 @@ class BlinkitConnector(PlatformConnector):
                 except Exception:
                     pass
 
+                is_chal_after, hard_block_after = await is_blocked_page(page)
+                if is_chal_after:
+                    if hard_block_after or not await clear_initial_challenge(page):
+                        consecutive_blocks += 1
+                        outcomes[location.pincode] = ([], False, "blinkit: Cloudflare challenge or empty response")
+                        continue
+
                 try:
                     prev_height = await page.evaluate("() => (document.body ? document.body.scrollHeight : 0)")
                 except Exception:
@@ -1005,10 +1012,8 @@ class BlinkitConnector(PlatformConnector):
                     has_search_json=has_search_json,
                 )
                 outcomes[location.pincode] = res_tuple
-                if res_tuple[2] is None:
-                    consecutive_blocks = 0
-                else:
-                    consecutive_blocks += 1
+                # Empty/unserviceable PINs (with normal Blinkit page title) must NOT abort remaining PINs.
+                consecutive_blocks = 0
 
                 if delay_seconds > 0 and idx < len(locations) - 1:
                     await asyncio.sleep(delay_seconds)

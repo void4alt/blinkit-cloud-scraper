@@ -69,7 +69,7 @@ jobs:
           PYTHONUNBUFFERED: "1"
           PYTHONPATH: .
           ENV_FILE: .env.blinkit
-          BLINKIT_PROXY: direct
+          BLINKIT_PROXY: ${{ secrets.BLINKIT_PROXY }}
           EC2_HOST: ${{ secrets.EC2_HOST }}
           SSH_KEY_PATH: ~/.ssh/ec2_key.pem
           TELEGRAM_BOT_TOKEN: ${{ secrets.BLINKIT_BOT_TOKEN }}

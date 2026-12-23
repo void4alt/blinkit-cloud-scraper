@@ -3310,6 +3310,27 @@ def test_blinkit_connector_accuracy_and_scrapling_hardening() -> None:
         assert blocked_batch["400047"][2] is not None and "Cloudflare" in blocked_batch["400047"][2]
         assert blocked_batch["560001"][2] is not None and "Cloudflare" in blocked_batch["560001"][2]
 
+        # Case F: Two empty/unserviceable PINs with normal Blinkit title do NOT abort remaining valid PINs
+        class MixedEmptyPage(DummyPage):
+            def __init__(self) -> None:
+                super().__init__("Buy hot wheels Online | blinkit", [])
+                self.reloads = 0
+
+            async def reload(self) -> None:
+                self.reloads += 1
+                self._dom_items = (
+                    [{"prid": "1404255", "title": "Hot Wheels Twin Mill", "price": 179.0, "available": True, "image": None}]
+                    if self.reloads == 3
+                    else []
+                )
+
+        scenario["page"] = MixedEmptyPage()
+        loc3 = Location(pincode="400102", lat=19.14, lon=72.83, city="Mumbai")
+        mixed_batch = await connector.search_many_scrapling("hot wheels", [loc, loc2, loc3], delay_seconds=0.0)
+        assert mixed_batch["400047"][2] is not None
+        assert mixed_batch["560001"][2] is not None
+        assert len(mixed_batch["400102"][0]) == 1 and mixed_batch["400102"][2] is None
+
     try:
         asyncio.run(runner())
     finally:
