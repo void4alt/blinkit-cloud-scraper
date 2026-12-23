@@ -3153,7 +3153,7 @@ def test_blinkit_connector_accuracy_and_scrapling_hardening() -> None:
     assert "💰 <b>Price:</b> Price check on site" in caption
 
     # 2. DOM script uses word-boundary /\bADD\b/i check
-    scrapling_src = inspect.getsource(BlinkitConnector._search_scrapling)
+    scrapling_src = inspect.getsource(BlinkitConnector.search_many_scrapling)
     assert r"/\\bADD\\b/i" in scrapling_src
 
     # 3. _search_scrapling handles Cloudflare challenge, DOM fallback, and authoritative JSON search
@@ -3277,6 +3277,38 @@ def test_blinkit_connector_accuracy_and_scrapling_hardening() -> None:
         json_res = await connector._search_scrapling("hot wheels", loc)
         assert json_res == []
         assert connector.last_scrape_authoritative is True
+
+        # Case D: search_many_scrapling reuses 1 browser session across multiple PINs
+        fetch_calls = 0
+        orig_async_fetch = DummyStealthyFetcher.async_fetch
+
+        async def counting_fetch(url: str, **kwargs: Any) -> Any:
+            nonlocal fetch_calls
+            fetch_calls += 1
+            return await orig_async_fetch(url, **kwargs)
+
+        DummyStealthyFetcher.async_fetch = staticmethod(counting_fetch)  # type: ignore[assignment]
+        scenario["page"] = DummyPage(
+            "Hot Wheels - Blinkit",
+            [{"prid": "1404255", "title": "Hot Wheels Twin Mill", "price": 179.0, "available": True, "image": None}],
+        )
+        loc2 = Location(pincode="560001", lat=12.97, lon=77.59, city="Bengaluru")
+        batch = await connector.search_many_scrapling("hot wheels", [loc, loc2], delay_seconds=0.0)
+        assert fetch_calls == 1
+        assert len(batch["400047"][0]) == 1 and batch["400047"][2] is None
+        assert len(batch["560001"][0]) == 1 and batch["560001"][2] is None
+
+        # Case E: Hard Cloudflare IP block text aborts immediately
+        class BlockedPage(DummyPage):
+            async def evaluate(self, script: str, *args: Any) -> Any:
+                if "innerText.slice" in script:
+                    return "Sorry, you have been blocked"
+                return await super().evaluate(script, *args)
+
+        scenario["page"] = BlockedPage("Hot Wheels - Blinkit", [])
+        blocked_batch = await connector.search_many_scrapling("hot wheels", [loc, loc2], delay_seconds=0.0)
+        assert blocked_batch["400047"][2] is not None and "Cloudflare" in blocked_batch["400047"][2]
+        assert blocked_batch["560001"][2] is not None and "Cloudflare" in blocked_batch["560001"][2]
 
     try:
         asyncio.run(runner())
@@ -3487,6 +3519,45 @@ def test_blinkit_watch_validation_and_cloud_sync_cmd_scan(tmp_path: Path) -> Non
             )
             assert ok_valid is True and saved is not None
             assert saved["platform"] == "blinkit" and saved["product_id"] == "1404263"
+
+            # Placeholder /prn/x/prid/... and slug-without-brand car links work even before DB has them
+            ok_x, saved_x, err_x = await commands._save_watch_url(
+                svc, uid, "400047", "https://blinkit.com/prn/x/prid/1383344", default_platform="blinkit"  # type: ignore[arg-type]
+            )
+            assert ok_x is True and saved_x is not None and err_x == ""
+            assert saved_x["product_id"] == "1383344"
+            assert saved_x["title"] == "Hot Wheels (1383344)"
+
+            ok_ridge, saved_ridge, _ = await commands._save_watch_url(
+                svc,
+                uid,
+                "400047",
+                "https://blinkit.com/prn/hot-wheels-ridge-crest-gt-die-cast-car/prid/1493152",
+                default_platform="blinkit",  # type: ignore[arg-type]
+            )
+            assert ok_ridge is True and saved_ridge is not None
+            assert saved_ridge["product_id"] == "1493152"
+
+            ok_no_brand_car, saved_nb, _ = await commands._save_watch_url(
+                svc,
+                uid,
+                "400047",
+                "https://blinkit.com/prn/ridge-crest-gt-die-cast-car/prid/1493153",
+                default_platform="blinkit",  # type: ignore[arg-type]
+            )
+            assert ok_no_brand_car is True and saved_nb is not None
+
+            # Watchlist-only mode matches prid 1383344 from /prn/x/prid/1383344 when synced
+            await db.update_prefs(uid, watchlist_only=True)
+            assert await db.is_product_watched(
+                uid,
+                "400047",
+                "blinkit",
+                "1383344",
+                url="https://blinkit.com/prn/hot-wheels-hw-test-ride-die-cast-car/prid/1383344",
+                title="Hot Wheels HW Test Ride Die Cast Car",
+            ) is True
+            await db.update_prefs(uid, watchlist_only=False)
 
             # 2. cmd_scan in cloud-sync-only mode skips direct live scan and shows cloud status + cached stock
             await db.upsert_product(
@@ -3788,7 +3859,7 @@ def test_blinkit_strict_add_vs_back_soon_availability() -> None:
     assert fc_results["3004"].available is True
 
     # 3. _search_scrapling() DOM fallback: missing `available` defaults to False and JS checks Back Soon + CTA buttons
-    scrapling_src = inspect.getsource(BlinkitConnector._search_scrapling)
+    scrapling_src = inspect.getsource(BlinkitConnector.search_many_scrapling)
     oos_lines = [line for line in scrapling_src.splitlines() if "const isOOS =" in line]
     assert oos_lines and "back soon" in oos_lines[0].lower()
     assert "querySelectorAll('button, [role=\"button\"]')" in scrapling_src
@@ -4038,7 +4109,7 @@ def test_blinkit_availability_edge_cases_and_disabled_add_bypass() -> None:
     assert _html_card_available(_card('<div>Hot Wheels</div><div role="button" aria-disabled="true"><span>ADD</span></div>')) is False
     assert _html_card_available(_card("<div>Hot Wheels</div><div><span>ADD</span></div>")) is True
 
-    scrapling_src = inspect.getsource(BlinkitConnector._search_scrapling)
+    scrapling_src = inspect.getsource(BlinkitConnector.search_many_scrapling)
     assert "el.closest('[disabled], [aria-disabled=\"true\"], button:disabled')" in scrapling_src
     assert "if (isDisabled(el)) continue;" in scrapling_src
     assert "if (isDisabled(el) || el.querySelector('div, button')) continue;" in scrapling_src

@@ -114,68 +114,64 @@ async def main():
     scraped_data: list[dict[str, Any]] = []
     scanned_pins: list[str] = []
     pin_status: dict[str, dict[str, Any]] = {}
+    locations: list[Location] = []
     async with httpx.AsyncClient() as client:
         resolver = PincodeResolver(db, settings, client)
-        
         for pin in pins:
-            print(f"\n🔍 Resolving location for PIN {pin}...")
             loc = await resolver.resolve(pin)
-            print(f"📍 Location: lat={loc.lat}, lon={loc.lon}, city={loc.city}")
-            
-            print(f"🌐 Scraping Blinkit for PIN {pin}...")
-            pin_data = []
+            print(f"📍 Resolved {pin}: lat={loc.lat}, lon={loc.lon}, city={loc.city}")
+            locations.append(loc)
+
+    print(f"\n🌐 Scraping Blinkit across {len(locations)} PIN(s) in a single browser session...")
+    batch = await connector.search_many_scrapling("hot wheels", locations)
+
+    for pin in pins:
+        products, authoritative, err = batch.get(pin, ([], False, "missing outcome"))
+        if err:
+            print(f"❌ Failed to scrape PIN {pin}: {err}")
+            pin_status[pin] = {"ok": False, "authoritative": False, "count": 0}
+            continue
+
+        print(f"✅ Found {len(products)} products for PIN {pin} (authoritative={authoritative})")
+        pin_data = []
+        for p in products:
+            item_dict = {
+                "pin_code": pin,
+                "platform": p.platform,
+                "product_id": p.product_id,
+                "title": p.title,
+                "price": p.price,
+                "mrp": p.mrp,
+                "available": p.available,
+                "url": p.url,
+                "search_url": p.search_url,
+                "url_verified": p.url_verified,
+                "image_url": p.image_url,
+            }
+            pin_data.append(item_dict)
+            scraped_data.append(item_dict)
+
+        entry = {"ok": True, "authoritative": bool(authoritative), "count": len(pin_data)}
+        pin_status[pin] = entry
+        scanned_pins.append(pin)
+
+        if settings.database_path.exists():
             try:
-                products = await connector._search_scrapling("hot wheels", loc)
-                print(f"✅ Found {len(products)} products for PIN {pin}")
-                for p in products:
-                    item_dict = {
-                        "pin_code": pin,
-                        "platform": p.platform,
-                        "product_id": p.product_id,
-                        "title": p.title,
-                        "price": p.price,
-                        "mrp": p.mrp,
-                        "available": p.available,
-                        "url": p.url,
-                        "search_url": p.search_url,
-                        "url_verified": p.url_verified,
-                        "image_url": p.image_url,
-                    }
-                    pin_data.append(item_dict)
-                    scraped_data.append(item_dict)
-
-                entry = {
-                    "ok": True,
-                    "authoritative": bool(getattr(connector, "last_scrape_authoritative", False)),
-                    "count": len(pin_data),
-                }
-                pin_status[pin] = entry
-                scanned_pins.append(pin)
-
-                if settings.database_path.exists():
-                    try:
-                        from scripts.import_blinkit_sync import sync_payload_data
-                        dispatched = await sync_payload_data({
-                            "scanned_pins": [pin],
-                            "pin_status": {pin: entry},
-                            "products": pin_data,
-                        })
-                        print(f"⚡ Instant sync complete for PIN {pin}: {dispatched} alerts sent!")
-                    except Exception as sync_err:
-                        print(f"⚠️ Instant sync error for PIN {pin}: {sync_err}")
-            except Exception as exc:
-                print(f"❌ Failed to scrape PIN {pin}: {exc}")
-                pin_status[pin] = {
-                    "ok": False,
-                    "authoritative": False,
-                    "count": 0,
-                }
+                from scripts.import_blinkit_sync import sync_payload_data
+                dispatched = await sync_payload_data({
+                    "scanned_pins": [pin],
+                    "pin_status": {pin: entry},
+                    "products": pin_data,
+                })
+                print(f"⚡ Instant sync complete for PIN {pin}: {dispatched} alerts sent!")
+            except Exception as sync_err:
+                print(f"⚠️ Instant sync error for PIN {pin}: {sync_err}")
 
     await db.close()
 
     if not scanned_pins and not scraped_data:
         print("⚠️ No PINs scraped successfully.")
-        return
+        raise SystemExit(1)
 
     local_json = REPO_ROOT / "data" / "blinkit_sync.json"
     local_json.parent.mkdir(parents=True, exist_ok=True)
