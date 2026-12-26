@@ -57,7 +57,7 @@ jobs:
       - name: Setup SSH Key & Tunnel
         env:
           EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
-          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_HOST: ${{ secrets.EC2_HOST || 'ubuntu@3.108.201.130' }}
         run: |
           mkdir -p ~/.ssh
           echo "$EC2_SSH_KEY" > ~/.ssh/ec2_key.pem
@@ -69,8 +69,8 @@ jobs:
           PYTHONUNBUFFERED: "1"
           PYTHONPATH: .
           ENV_FILE: .env.blinkit
-          BLINKIT_PROXY: ${{ secrets.BLINKIT_PROXY }}
-          EC2_HOST: ${{ secrets.EC2_HOST }}
+          BLINKIT_PROXY: ${{ secrets.BLINKIT_PROXY || 'direct' }}
+          EC2_HOST: ${{ secrets.EC2_HOST || 'ubuntu@3.108.201.130' }}
           SSH_KEY_PATH: ~/.ssh/ec2_key.pem
           TELEGRAM_BOT_TOKEN: ${{ secrets.BLINKIT_BOT_TOKEN }}
         run: |
