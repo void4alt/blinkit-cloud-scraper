@@ -263,7 +263,7 @@ async def _run_sync_once():
             "ssh", "-o", "StrictHostKeyChecking=no", "-o", "ConnectTimeout=15", "-i", str(SSH_KEY), EC2_HOST,
             remote_cmd,
         ]
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
         print(res.stdout)
         if res.stderr:
             print("Remote stderr:", res.stderr)
