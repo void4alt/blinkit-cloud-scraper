@@ -845,10 +845,41 @@ class BlinkitConnector(PlatformConnector):
         query: str,
         locations: Sequence[Location],
         *,
-        delay_seconds: float = 1.4,
+        delay_seconds: float = 0.6,
+        batch_size: int = 9,
     ) -> dict[str, tuple[list[ProductResult], bool, str | None]]:
         if not locations:
             return {}
+        locs = list(locations)
+        chunk_len = max(1, int(batch_size or len(locs)))
+        if len(locs) > chunk_len:
+            all_outcomes: dict[str, tuple[list[ProductResult], bool, str | None]] = {}
+            for start in range(0, len(locs), chunk_len):
+                chunk = locs[start : start + chunk_len]
+                chunk_res = await self.search_many_scrapling(
+                    query, chunk, delay_seconds=delay_seconds, batch_size=chunk_len
+                )
+                all_outcomes.update(chunk_res)
+                # Fast-abort remaining chunks only if the initial browser load itself hit Cloudflare challenge
+                if start == 0 and all(
+                    err == "blinkit: Cloudflare challenge or empty response"
+                    for _, _, err in chunk_res.values()
+                ):
+                    for rest in locs[start + chunk_len :]:
+                        all_outcomes[rest.pincode] = (
+                            [],
+                            False,
+                            "blinkit: Cloudflare challenge or empty response",
+                        )
+                    break
+
+            any_ok = any(err is None for _, _, err in all_outcomes.values())
+            self.last_scrape_authoritative = any(
+                auth for _, auth, err in all_outcomes.values() if err is None
+            )
+            if any_ok:
+                self.mark_ok()
+            return all_outcomes
         try:
             from scrapling import StealthyFetcher
             from scrapling.engines.camo import CamoufoxEngine

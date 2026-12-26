@@ -4530,11 +4530,12 @@ def test_blinkit_api_headers_pagination_and_failures() -> None:
         "lon": "77.2433",
     }
 
-    # 2. Verify Turnstile solver removed and paced default delay (1.4s)
+    # 2. Verify Turnstile solver removed and paced default delay (0.6s) + 9-PIN batch size
     scrapling_src = inspect.getsource(BlinkitConnector.search_many_scrapling)
     assert "solve_cf_turnstile" not in scrapling_src
     sig = inspect.signature(BlinkitConnector.search_many_scrapling)
-    assert sig.parameters["delay_seconds"].default == 1.4
+    assert sig.parameters["delay_seconds"].default == 0.6
+    assert sig.parameters["batch_size"].default == 9
 
     # 3. Strict _blinkit_availability: Add-to-Cart only; Back soon / Notify / missing ATC = OOS
     assert _blinkit_availability({"cta": {"text": "ADD"}, "inventory": 3}) == (True, "blinkit_atc")
@@ -4985,6 +4986,54 @@ def test_blinkit_sync_db_guard_notification_retry_and_error_handling(
             rate_limit_backoff=0.01,
         )
         assert rl_calls["n"] == 2 and rl_cf is False and rl_err is None and len(rl_payloads) == 1
+
+        # Verify batch_size splits PINs cleanly across fresh sessions and isolates 429s
+        chunk_locs = [
+            Location(pincode="400102", lat=19.1363, lon=72.8277, city="Mumbai"),
+            Location(pincode="110024", lat=28.5129, lon=77.2170, city="Delhi"),
+            Location(pincode="560003", lat=13.0011, lon=77.5725, city="Bengaluru"),
+        ]
+        chunk_fetches = {"count": 0}
+
+        class ChunkPage(FakePage):
+            async def evaluate(self, script: str, arg: Any = None) -> Any:
+                if "window.scrollTo" in script:
+                    for h in self._req_handlers:
+                        await h(types.SimpleNamespace(method="POST", url="https://blinkit.com/v1/layout/search?q=hot+wheels", headers={"auth_key": "k"}, post_data="{}"))
+                    return 500
+                if "fetch(url" in script:
+                    if chunk_fetches["count"] == 1:
+                        return {"status": 429, "ok": False, "text": "rate limit"}
+                    return {"status": 200, "ok": True, "text": json.dumps(payload)}
+                return ""
+
+        class ChunkStealthyFetcher:
+            @staticmethod
+            async def async_fetch(url: str, **kwargs: Any) -> Any:
+                chunk_fetches["count"] += 1
+                await kwargs["page_action"](ChunkPage())
+                return types.SimpleNamespace(cookies={})
+
+        scrapling_mod2 = types.ModuleType("scrapling")
+        scrapling_mod2.StealthyFetcher = ChunkStealthyFetcher  # type: ignore[attr-defined]
+        sys.modules["scrapling"] = scrapling_mod2
+        sys.modules["scrapling.engines"] = engines_mod
+        sys.modules["scrapling.engines.camo"] = camo_mod
+        try:
+            chunked_out = await connector.search_many_scrapling(
+                "hot wheels", chunk_locs, delay_seconds=0.0, batch_size=2
+            )
+        finally:
+            for k, v in saved_mods.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+
+        assert chunk_fetches["count"] == 2
+        assert "429" in (chunked_out["400102"][2] or "")
+        assert "429" in (chunked_out["110024"][2] or "")
+        assert len(chunked_out["560003"][0]) == 1 and chunked_out["560003"][2] is None
 
     asyncio.run(runner())
 
