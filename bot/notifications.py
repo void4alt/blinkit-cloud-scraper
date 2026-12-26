@@ -185,6 +185,23 @@ class Notifier:
                     self.logger.info("user %s blocked the bot; muting alerts", alert.tg_id)
                     await self.db.set_notifications(alert.tg_id, False)
                     await self.db.release_notification(alert.tg_id, int(row["id"]), episode, alert.kind)
+                except (TimedOut, NetworkError) as exc:
+                    if not getattr(self.bot, "_initialized", True) or "not initialized" in str(exc).lower():
+                        self.logger.warning("alert failed for %s: %s", alert.tg_id, exc)
+                        await self.db.release_notification(alert.tg_id, int(row["id"]), episode, alert.kind)
+                        aborted = True
+                        self.logger.info("bot HTTP client shut down; stopping remaining dispatch cleanly")
+                        return
+                    await asyncio.sleep(1.0)
+                    try:
+                        await self._deliver(alert.tg_id, row, caption, keyboard, images)
+                        sent += 1
+                    except TelegramError as retry_exc:
+                        self.logger.warning("alert failed for %s after retry (%s): %s", alert.tg_id, exc, retry_exc)
+                        await self.db.release_notification(alert.tg_id, int(row["id"]), episode, alert.kind)
+                        if not getattr(self.bot, "_initialized", True) or "not initialized" in str(retry_exc).lower():
+                            aborted = True
+                            self.logger.info("bot HTTP client shut down; stopping remaining dispatch cleanly")
                 except TelegramError as exc:
                     self.logger.warning("alert failed for %s: %s", alert.tg_id, exc)
                     await self.db.release_notification(alert.tg_id, int(row["id"]), episode, alert.kind)

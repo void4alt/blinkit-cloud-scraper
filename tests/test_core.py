@@ -4810,3 +4810,166 @@ def test_blinkit_api_headers_pagination_and_failures() -> None:
     asyncio.run(runner())
 
 
+def test_blinkit_sync_db_guard_notification_retry_and_error_handling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Verify EC2 sync isolation, transient Telegram alert retry, on_error network log, and browser launch retry."""
+    import logging
+    import types
+    from bot.commands import on_error
+    from bot.notifications import Notifier
+    from platforms.base import Location
+    from platforms.blinkit import BlinkitConnector
+    from scanner.monitor import Alert
+    from scripts.scrape_and_sync_blinkit import _should_use_local_db
+    from telegram.error import TimedOut
+
+    hotwheels_db = tmp_path / "hotwheels.db"
+    hotwheels_db.write_text("", encoding="utf-8")
+    blinkit_db = tmp_path / "blinkit.db"
+    blinkit_db.write_text("", encoding="utf-8")
+
+    monkeypatch.delenv("BLINKIT_FORCE_EC2_SYNC", raising=False)
+    assert _should_use_local_db(types.SimpleNamespace(database_path=hotwheels_db)) is False
+    assert _should_use_local_db(types.SimpleNamespace(database_path=blinkit_db)) is True
+
+    monkeypatch.setenv("BLINKIT_FORCE_EC2_SYNC", "1")
+    assert _should_use_local_db(types.SimpleNamespace(database_path=blinkit_db)) is False
+
+    async def runner() -> None:
+        settings = make_settings(tmp_path)
+        settings = replace(settings, enabled_platforms=("blinkit",))
+        db = Database(tmp_path / "test_notify.db")
+        await db.connect()
+        try:
+            tg_id = 555001
+            await db.get_or_create_user(tg_id, "tester")
+            await db.add_pin(tg_id, "400102")
+            from platforms.base import ProductResult
+
+            upsert = await db.upsert_product(
+                ProductResult(
+                    platform="blinkit",
+                    product_id="999111",
+                    title="Hot Wheels Porsche 911",
+                    price=179.0,
+                    available=True,
+                    url="https://blinkit.com/prn/hot-wheels-porsche-911/prid/999111",
+                    image_url="https://cdn.example.com/car.jpg",
+                ),
+                "400102",
+            )
+            row = await db.get_product(upsert.row_id)
+            assert row is not None
+
+            class FlakyBot:
+                _initialized = True
+                def __init__(self) -> None:
+                    self.attempts = 0
+                async def send_photo(self, **kwargs: Any) -> None:
+                    self.attempts += 1
+                    raise TimedOut("transient read timeout")
+                async def send_message(self, **kwargs: Any) -> None:
+                    self.attempts += 1
+                    if self.attempts <= 2:
+                        raise TimedOut("transient gateway timeout")
+
+            bot = FlakyBot()
+            notifier = Notifier(bot=bot, db=db, settings=settings)
+            sent = await notifier.dispatch([Alert(tg_id=tg_id, kind="in_stock", row=row, price=179.0)])
+            assert sent == 1
+            assert bot.attempts == 4
+
+            # Transient TimedOut/NetworkError in on_error logs warning without ERROR traceback
+            caplog.set_level(logging.WARNING, logger="radar.commands")
+            ctx = types.SimpleNamespace(error=TimedOut("poll timeout"))
+            await on_error(None, ctx)
+            assert any("transient telegram network error" in rec.message for rec in caplog.records)
+        finally:
+            await db.close()
+
+        # Verify transient browser launch failure retries once cleanly
+        connector = BlinkitConnector(make_settings(tmp_path))
+        attempts = {"count": 0}
+        payload = {
+            "is_success": True,
+            "response": {
+                "snippets": [{
+                    "data": {
+                        "identity": {"id": "888222"},
+                        "name": {"text": "Hot Wheels Nissan GT-R"},
+                        "price": 179,
+                        "inventory": 3,
+                        "atc_action": {"text": "ADD"},
+                    }
+                }],
+                "pagination": {},
+            },
+        }
+
+        class FakeContext:
+            async def set_geolocation(self, coords: dict[str, Any]) -> None:
+                return None
+            async def grant_permissions(self, perms: list[str]) -> None:
+                return None
+            async def add_cookies(self, cookies: list[dict[str, Any]]) -> None:
+                return None
+
+        class FakePage:
+            url = "https://blinkit.com/s/?q=hot+wheels"
+            context = FakeContext()
+            def __init__(self) -> None:
+                self._req_handlers: list[Any] = []
+            def on(self, ev: str, fn: Any) -> None:
+                if ev == "request":
+                    self._req_handlers.append(fn)
+            async def title(self) -> str:
+                return "Buy hot wheels Online | blinkit"
+            async def wait_for_timeout(self, ms: int) -> None:
+                return None
+            async def evaluate(self, script: str, arg: Any = None) -> Any:
+                if "window.scrollTo" in script:
+                    for h in self._req_handlers:
+                        await h(types.SimpleNamespace(method="POST", url="https://blinkit.com/v1/layout/search?q=hot+wheels", headers={"auth_key": "k"}, post_data="{}"))
+                    return 500
+                if "fetch(url" in script:
+                    return {"status": 200, "ok": True, "text": json.dumps(payload)}
+                return ""
+
+        class FlakyStealthyFetcher:
+            @staticmethod
+            async def async_fetch(url: str, **kwargs: Any) -> Any:
+                attempts["count"] += 1
+                if attempts["count"] == 1:
+                    raise RuntimeError("transient browser launch error")
+                await kwargs["page_action"](FakePage())
+                return types.SimpleNamespace(cookies={})
+
+        scrapling_mod = types.ModuleType("scrapling")
+        scrapling_mod.StealthyFetcher = FlakyStealthyFetcher  # type: ignore[attr-defined]
+        engines_mod = types.ModuleType("scrapling.engines")
+        camo_mod = types.ModuleType("scrapling.engines.camo")
+        camo_mod.CamoufoxEngine = type("FakeCamo", (), {"_get_camoufox_options": lambda s: {}})  # type: ignore[attr-defined]
+
+        saved_mods = {k: sys.modules.get(k) for k in ("scrapling", "scrapling.engines", "scrapling.engines.camo")}
+        sys.modules["scrapling"] = scrapling_mod
+        sys.modules["scrapling.engines"] = engines_mod
+        sys.modules["scrapling.engines.camo"] = camo_mod
+        try:
+            out = await connector.search_many_scrapling(
+                "hot wheels", [Location(pincode="400102", lat=19.1363, lon=72.8277, city="Mumbai")], delay_seconds=0.0
+            )
+        finally:
+            for k, v in saved_mods.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+
+        assert attempts["count"] == 2
+        assert len(out["400102"][0]) == 1 and out["400102"][1] is True and out["400102"][2] is None
+
+    asyncio.run(runner())
+
+
+

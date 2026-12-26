@@ -974,7 +974,7 @@ class BlinkitConnector(PlatformConnector):
             page.on("request", on_request)
             page.on("response", on_response)
 
-            for _ in range(8):
+            for _ in range(2):
                 if api_template is not None:
                     break
                 await page.wait_for_timeout(200)
@@ -1237,7 +1237,19 @@ class BlinkitConnector(PlatformConnector):
             fetch_kwargs["geoip"] = True
 
         async with _SCRAPLING_SEMAPHORE:
-            response = await StealthyFetcher.async_fetch(url, **fetch_kwargs)
+            response = None
+            for attempt in range(2):
+                try:
+                    response = await StealthyFetcher.async_fetch(url, **fetch_kwargs)
+                    break
+                except Exception:
+                    if attempt >= 1:
+                        raise
+                    outcomes.clear()
+                    captured_payloads.clear()
+                    has_search_json = False
+                    api_template = None
+                    await asyncio.sleep(1.0)
 
         if getattr(response, "cookies", None) and isinstance(response.cookies, dict):
             self._cookies.update(response.cookies)

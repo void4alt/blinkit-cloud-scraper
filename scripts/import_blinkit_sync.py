@@ -240,11 +240,15 @@ async def sync_payload_data(data: dict | list) -> int:
         await db.close()
 
 
-async def sync():
+async def sync() -> int:
     sync_path = REPO_ROOT / "data" / "blinkit_sync.json"
-    with open(sync_path, "r", encoding="utf-8") as f:
-        data = json.load(f)
-    await sync_payload_data(data)
+    try:
+        with open(sync_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, json.JSONDecodeError) as exc:
+        logger.error("Failed to read Blinkit sync payload at %s: %s", sync_path, exc)
+        raise SystemExit(1) from exc
+    return await sync_payload_data(data)
 
 
 if __name__ == "__main__":

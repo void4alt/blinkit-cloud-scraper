@@ -12,7 +12,7 @@ from functools import wraps
 from typing import Any, Awaitable, Callable
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
-from telegram.error import BadRequest, TelegramError
+from telegram.error import BadRequest, NetworkError, TelegramError, TimedOut
 from telegram.ext import ContextTypes
 
 from bot.keyboards import (
@@ -36,7 +36,7 @@ from bot.keyboards import (
 from bot.services import Services
 from platforms.base import ScanContext
 from scanner.monitor import Alert
-from scanner.product_matcher import is_hot_wheels
+from scanner.product_matcher import NEGATIVE_PATTERNS, NON_PRODUCT_PATTERNS, TOY_HINTS, is_hot_wheels
 from utils.errors import PlatformError
 from utils.helpers import (
     RateLimiter,
@@ -81,6 +81,11 @@ UNRESOLVED_SHORTENER_HOSTS = (
     "goo.gl",
     "app.link",
     "page.link",
+)
+_NON_HW_BRAND_RE = re.compile(
+    r"\b(matchbox|majorette|tomica|maisto|burago|bburago|lego|barbie|nerf|"
+    r"kinsmart|welly|funskool|centy)\b",
+    re.IGNORECASE,
 )
 
 
@@ -375,16 +380,33 @@ async def _save_watch_url(
     db_title = matches[0]["title"] if matches and is_hot_wheels(matches[0]["title"]) else ""
 
     title = db_title or title_hint
-    if platform in {"firstcry", "blinkit"} and not db_title:
+    if platform == "firstcry" and not db_title:
         check_title = ensure_hot_wheels_title(title_hint, clean_lower)
         if not is_hot_wheels(check_title):
             return (
                 False,
                 None,
-                f"⚠️ Only <b>Hot Wheels</b> toys are monitored on {esc(platform_label(platform))} "
+                "⚠️ Only <b>Hot Wheels</b> toys are monitored on FirstCry "
                 "(other brands like Matchbox/Majorette or non-toy merchandise are not tracked).",
             )
         title = check_title
+    elif platform == "blinkit" and not db_title:
+        check_title = ensure_hot_wheels_title(title_hint, clean_lower)
+        if is_hot_wheels(check_title):
+            title = check_title
+        elif (
+            TOY_HINTS.search(check_title)
+            and not _NON_HW_BRAND_RE.search(check_title)
+            and not any(p.search(check_title) for p in (*NEGATIVE_PATTERNS, *NON_PRODUCT_PATTERNS))
+        ):
+            title = check_title
+        else:
+            return (
+                False,
+                None,
+                "⚠️ Only <b>Hot Wheels</b> toys are monitored on Blinkit "
+                "(other brands like Matchbox/Majorette or non-toy merchandise are not tracked).",
+            )
     await svc.db.add_specific_alert(tg_id, platform, pin, str(prod_id), clean_url, title)
 
     if platform == "firstcry":
@@ -2570,10 +2592,14 @@ handle_pin_text = handle_plain_text
 
 
 async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
-    logger.error("unhandled handler error", exc_info=context.error)
+    err = context.error
+    if isinstance(err, (NetworkError, TimedOut)):
+        logger.warning("transient telegram network error: %s", err)
+        return
+    logger.error("unhandled handler error", exc_info=err)
     if isinstance(update, Update) and update.effective_message:
         try:
-            err_msg = str(context.error or "").lower()
+            err_msg = str(err or "").lower()
             if "locked" in err_msg or "busy" in err_msg:
                 await update.effective_message.reply_text(
                     "⏳ Radar is syncing latest store inventory. Please try your command again in a few seconds!"

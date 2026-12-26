@@ -11,6 +11,11 @@ import time
 from pathlib import Path
 from typing import Any
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
@@ -47,10 +52,18 @@ EC2_HOST = os.environ.get("EC2_HOST", "ubuntu@3.108.201.130")
 EC2_BLINKIT_DIR = os.environ.get("EC2_BLINKIT_DIR", "/home/ubuntu/hotwheels-blinkit-radar").rstrip("/") or "/home/ubuntu/hotwheels-blinkit-radar"
 SSH_KEY = Path(os.environ.get("SSH_KEY_PATH", "data/hotwheels-radar-key.pem")).expanduser().resolve()
 
+def _should_use_local_db(settings: Any) -> bool:
+    """Use local SQLite DB only when explicitly targeting a Blinkit DB without EC2 push override."""
+    if os.environ.get("BLINKIT_FORCE_EC2_SYNC", "").strip() == "1":
+        return False
+    db_path = getattr(settings, "database_path", None)
+    return bool(db_path and db_path.exists() and db_path.name == "blinkit.db")
+
+
 def get_target_pins() -> list[str]:
     settings = get_settings()
     local_db = settings.database_path
-    if local_db.exists():
+    if _should_use_local_db(settings):
         try:
             import sqlite3
             con = sqlite3.connect(local_db)
@@ -103,6 +116,27 @@ def get_target_pins() -> list[str]:
     return TARGET_PINS
 
 async def main():
+    lock_handle = None
+    if fcntl is not None:
+        lock_handle = open("/tmp/blinkit_sync.lock", "w")
+        try:
+            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("⏳ Previous Blinkit sync is still running; skipping overlapping cycle.")
+            lock_handle.close()
+            return
+    try:
+        await _run_sync_once()
+    finally:
+        if lock_handle is not None:
+            try:
+                fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
+            except Exception:
+                pass
+            lock_handle.close()
+
+
+async def _run_sync_once():
     pins = get_target_pins()
     print(f"🚀 Starting Blinkit scraper for PINs: {pins}")
     settings = replace(get_settings(), blinkit_use_scrapling=True)
@@ -160,7 +194,7 @@ async def main():
         pin_status[pin] = entry
         scanned_pins.append(pin)
 
-        if settings.database_path.exists():
+        if _should_use_local_db(settings):
             try:
                 from scripts.import_blinkit_sync import sync_payload_data
                 dispatched = await sync_payload_data({
@@ -206,26 +240,35 @@ async def main():
     local_json.write_text(json.dumps(sync_payload, indent=2), encoding="utf-8")
     print(f"\n📦 Saved {len(scraped_data)} product entries across {len(scanned_pins)} PINs to {local_json}.")
 
-    if settings.database_path.exists():
+    if _should_use_local_db(settings):
         print("ℹ️ Instant per-PIN sync already completed against local DB.")
     elif SSH_KEY.exists():
         print(f"Transferring {local_json} to EC2 ({EC2_HOST}:{EC2_BLINKIT_DIR})...")
         remote_sync_path = f"{EC2_BLINKIT_DIR}/data/blinkit_sync.json"
+        remote_tmp_path = f"{remote_sync_path}.tmp"
         subprocess.run(
-            ["scp", "-o", "StrictHostKeyChecking=no", "-i", str(SSH_KEY), str(local_json), f"{EC2_HOST}:{shlex.quote(remote_sync_path)}"],
+            ["scp", "-o", "StrictHostKeyChecking=no", "-o", "ConnectTimeout=15", "-i", str(SSH_KEY), str(local_json), f"{EC2_HOST}:{shlex.quote(remote_tmp_path)}"],
             check=True,
+            timeout=45,
         )
-        print("✅ Transferred blinkit_sync.json to EC2.")
+        print("✅ Transferred blinkit_sync.json.tmp to EC2.")
 
-        # 2. Run remote import
+        # 2. Atomically move into place and run remote import
+        remote_cmd = (
+            f"cd {shlex.quote(EC2_BLINKIT_DIR)} && "
+            f"mv -f {shlex.quote(remote_tmp_path)} {shlex.quote(remote_sync_path)} && "
+            f"ENV_FILE=.env.blinkit PYTHONPATH=. .venv/bin/python scripts/import_blinkit_sync.py"
+        )
         cmd = [
-            "ssh", "-o", "StrictHostKeyChecking=no", "-i", str(SSH_KEY), EC2_HOST,
-            f"cd {shlex.quote(EC2_BLINKIT_DIR)} && ENV_FILE=.env.blinkit PYTHONPATH=. .venv/bin/python scripts/import_blinkit_sync.py",
+            "ssh", "-o", "StrictHostKeyChecking=no", "-o", "ConnectTimeout=15", "-i", str(SSH_KEY), EC2_HOST,
+            remote_cmd,
         ]
-        res = subprocess.run(cmd, capture_output=True, text=True)
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
         print(res.stdout)
         if res.stderr:
             print("Remote stderr:", res.stderr)
+        if res.returncode != 0:
+            raise SystemExit(res.returncode)
     else:
         print("ℹ️ SSH key not found on disk. Scraped data saved locally.")
 
