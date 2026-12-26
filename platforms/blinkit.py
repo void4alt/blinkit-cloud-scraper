@@ -747,6 +747,8 @@ class BlinkitConnector(PlatformConnector):
         requester: Callable[[str, dict[str, str], str], Awaitable[dict[str, Any]]],
         *,
         max_pages: int = 4,
+        page_delay: float = 0.0,
+        rate_limit_backoff: float = 0.0,
     ) -> tuple[list[Any], bool, str | None]:
         """Poll Blinkit /v1/layout/search pages via an async requester."""
         from scanner.product_matcher import is_hot_wheels
@@ -757,6 +759,9 @@ class BlinkitConnector(PlatformConnector):
 
         for page_num in range(1, max_pages + 1):
             resp = await requester(current_url, headers, current_body)
+            if isinstance(resp, dict) and resp.get("status") == 429 and rate_limit_backoff > 0:
+                await asyncio.sleep(rate_limit_backoff)
+                resp = await requester(current_url, headers, current_body)
             if not isinstance(resp, dict):
                 return [], False, "blinkit: invalid API response"
 
@@ -778,6 +783,8 @@ class BlinkitConnector(PlatformConnector):
             )
             if status in (403, 429) or is_challenge:
                 return [], True, f"blinkit: HTTP {status or 'challenge'} Cloudflare/rate-limit block"
+            if status == 400:
+                return [], False, "blinkit: unserviceable / HTTP 400"
             if not (200 <= status < 300):
                 detail = resp.get("error")
                 suffix = f" ({detail})" if status == 0 and detail else ""
@@ -828,6 +835,8 @@ class BlinkitConnector(PlatformConnector):
 
             current_body = json.dumps(postback_params or {})
             current_url = resolved_next
+            if page_delay > 0:
+                await asyncio.sleep(page_delay)
 
         return payloads, False, None
 
@@ -836,7 +845,7 @@ class BlinkitConnector(PlatformConnector):
         query: str,
         locations: Sequence[Location],
         *,
-        delay_seconds: float = 0.35,
+        delay_seconds: float = 1.4,
     ) -> dict[str, tuple[list[ProductResult], bool, str | None]]:
         if not locations:
             return {}
@@ -1029,6 +1038,8 @@ class BlinkitConnector(PlatformConnector):
                         api_headers,
                         api_template.get("post_data"),
                         page_requester,
+                        page_delay=0.35 if delay_seconds > 0 else 0.0,
+                        rate_limit_backoff=6.0 if delay_seconds > 0 else 0.0,
                     )
                     if api_err is not None:
                         outcomes[location.pincode] = ([], False, api_err)

@@ -4530,11 +4530,11 @@ def test_blinkit_api_headers_pagination_and_failures() -> None:
         "lon": "77.2433",
     }
 
-    # 2. Verify Turnstile solver removed and default delay lowered to 0.35s
+    # 2. Verify Turnstile solver removed and paced default delay (1.4s)
     scrapling_src = inspect.getsource(BlinkitConnector.search_many_scrapling)
     assert "solve_cf_turnstile" not in scrapling_src
     sig = inspect.signature(BlinkitConnector.search_many_scrapling)
-    assert sig.parameters["delay_seconds"].default == 0.35
+    assert sig.parameters["delay_seconds"].default == 1.4
 
     # 3. Strict _blinkit_availability: Add-to-Cart only; Back soon / Notify / missing ATC = OOS
     assert _blinkit_availability({"cta": {"text": "ADD"}, "inventory": 3}) == (True, "blinkit_atc")
@@ -4968,6 +4968,23 @@ def test_blinkit_sync_db_guard_notification_retry_and_error_handling(
 
         assert attempts["count"] == 2
         assert len(out["400102"][0]) == 1 and out["400102"][1] is True and out["400102"][2] is None
+
+        # Verify 429 rate-limit backoff retries once cleanly without aborting batch
+        rl_calls = {"n": 0}
+        async def rl_requester(u: str, h: dict[str, str], b: str) -> dict[str, Any]:
+            rl_calls["n"] += 1
+            if rl_calls["n"] == 1:
+                return {"status": 429, "ok": False, "text": "rate limit"}
+            return {"status": 200, "ok": True, "text": json.dumps(payload)}
+        rl_payloads, rl_cf, rl_err = await connector._poll_api_pages(
+            "hot wheels",
+            Location(pincode="400102", lat=19.1363, lon=72.8277, city="Mumbai"),
+            {"lat": "19.1363", "lon": "72.8277"},
+            "{}",
+            rl_requester,
+            rate_limit_backoff=0.01,
+        )
+        assert rl_calls["n"] == 2 and rl_cf is False and rl_err is None and len(rl_payloads) == 1
 
     asyncio.run(runner())
 
