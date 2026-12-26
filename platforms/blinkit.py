@@ -849,7 +849,7 @@ class BlinkitConnector(PlatformConnector):
         query: str,
         locations: Sequence[Location],
         *,
-        delay_seconds: float = 0.55,
+        delay_seconds: float = 1.8,
         batch_size: int = 0,
         rotate_every: int = 6,
     ) -> dict[str, tuple[list[ProductResult], bool, str | None]]:
@@ -1087,8 +1087,8 @@ class BlinkitConnector(PlatformConnector):
                         api_headers,
                         api_template.get("post_data"),
                         page_requester,
-                        page_delay=0.35 if delay_seconds > 0 else 0.0,
-                        rate_limit_backoff=6.0 if delay_seconds > 0 else 0.0,
+                        page_delay=0.6 if delay_seconds > 0 else 0.0,
+                        rate_limit_backoff=15.0 if delay_seconds > 0 else 0.0,
                     )
                     if api_err is not None:
                         outcomes[location.pincode] = ([], False, api_err)

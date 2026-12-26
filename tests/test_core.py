@@ -4530,11 +4530,11 @@ def test_blinkit_api_headers_pagination_and_failures() -> None:
         "lon": "77.2433",
     }
 
-    # 2. Verify Turnstile solver removed, paced default delay (0.55s), single-session default, rotate_every=6
+    # 2. Verify Turnstile solver removed, paced default delay (1.8s), single-session default, rotate_every=6
     scrapling_src = inspect.getsource(BlinkitConnector.search_many_scrapling)
     assert "solve_cf_turnstile" not in scrapling_src
     sig = inspect.signature(BlinkitConnector.search_many_scrapling)
-    assert sig.parameters["delay_seconds"].default == 0.55
+    assert sig.parameters["delay_seconds"].default == 1.8
     assert sig.parameters["batch_size"].default == 0
     assert sig.parameters["rotate_every"].default == 6
 
