@@ -7,6 +7,7 @@ import os
 import shlex
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -42,7 +43,7 @@ from platforms.blinkit import BlinkitConnector
 from utils.pincode import PincodeResolver
 
 TARGET_PINS = ["400047", "400054", "400056", "400104"]
-EC2_HOST = os.environ.get("EC2_HOST", "")
+EC2_HOST = os.environ.get("EC2_HOST", "ubuntu@3.108.201.130")
 EC2_BLINKIT_DIR = os.environ.get("EC2_BLINKIT_DIR", "/home/ubuntu/hotwheels-blinkit-radar").rstrip("/") or "/home/ubuntu/hotwheels-blinkit-radar"
 SSH_KEY = Path(os.environ.get("SSH_KEY_PATH", "data/hotwheels-radar-key.pem")).expanduser().resolve()
 
@@ -113,6 +114,7 @@ async def main():
     import httpx
     scraped_data: list[dict[str, Any]] = []
     scanned_pins: list[str] = []
+    failed_errors: list[tuple[str, str]] = []
     pin_status: dict[str, dict[str, Any]] = {}
     locations: list[Location] = []
     async with httpx.AsyncClient() as client:
@@ -123,13 +125,16 @@ async def main():
             locations.append(loc)
 
     print(f"\n🌐 Scraping Blinkit across {len(locations)} PIN(s) in a single browser session...")
+    scan_started = time.monotonic()
     batch = await connector.search_many_scrapling("hot wheels", locations)
+    scan_elapsed = time.monotonic() - scan_started
 
     for pin in pins:
         products, authoritative, err = batch.get(pin, ([], False, "missing outcome"))
         if err:
             print(f"❌ Failed to scrape PIN {pin}: {err}")
             pin_status[pin] = {"ok": False, "authoritative": False, "count": 0}
+            failed_errors.append((pin, str(err)))
             continue
 
         print(f"✅ Found {len(products)} products for PIN {pin} (authoritative={authoritative})")
@@ -168,6 +173,24 @@ async def main():
                 print(f"⚠️ Instant sync error for PIN {pin}: {sync_err}")
 
     await db.close()
+
+    ok_count = len(scanned_pins)
+    auth_count = sum(1 for st in pin_status.values() if st.get("ok") and st.get("authoritative"))
+    print(
+        f"\n📊 Blinkit scan summary: elapsed={scan_elapsed:.1f}s | "
+        f"pins={len(pins)} | ok={ok_count} (authoritative={auth_count}) | "
+        f"failed={len(failed_errors)} | products={len(scraped_data)}"
+    )
+    if failed_errors:
+        by_reason: dict[str, list[str]] = {}
+        for pin, reason in failed_errors:
+            by_reason.setdefault(reason, []).append(pin)
+        samples = "; ".join(
+            f"{reason} (PINs: {', '.join(ps[:3])}{f' +{len(ps) - 3}' if len(ps) > 3 else ''})"
+            for reason, ps in list(by_reason.items())[:3]
+        )
+        extra = f" (+{len(by_reason) - 3} more reason(s))" if len(by_reason) > 3 else ""
+        print(f"⚠️ Failure reasons: {samples}{extra}")
 
     if not scanned_pins and not scraped_data:
         print("⚠️ No PINs scraped successfully.")

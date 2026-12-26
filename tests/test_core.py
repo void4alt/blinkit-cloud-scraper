@@ -4481,3 +4481,332 @@ def test_announce_blinkit_bot_dry_run_and_send(tmp_path: Path, monkeypatch: Any,
     ]
     assert "Broadcast Summary: sent=4, pinned=3, blocked=1, failed=0" in send_out
 
+
+def test_blinkit_api_headers_pagination_and_failures() -> None:
+    """Unit tests for Blinkit _build_api_headers, _poll_api_pages, challenge/error handling, and strict availability."""
+    import inspect
+    import types
+    from platforms.blinkit import BlinkitConnector, _blinkit_availability, _build_api_headers
+
+    loc_mum = Location(pincode="400102", lat=19.1363, lon=72.8277, city="Mumbai")
+    loc_del = Location(pincode="110024", lat=28.5677, lon=77.2433, city="New Delhi")
+
+    # 1. _build_api_headers lowercases allowlisted headers, strips disallowed ones, and overrides lat/lon
+    captured_headers = {
+        "Content-Type": "application/json",
+        "Auth_Key": "auth-123",
+        "App_Client": "consumer_web",
+        "Device_Id": "dev-999",
+        "Rn_Bundle_Version": "1001001",
+        "App_Version": "3020000",
+        "Web_App_Version": "10080100",
+        "Session_Uuid": "sess-abc",
+        "Access_Token": "tok-xyz",
+        "Cookie": "__cf_bm=secret",
+        "User-Agent": "Mozilla/5.0",
+        "Host": "blinkit.com",
+        "X-Extra-Header": "ignore-me",
+        "Lat": "12.0000",
+        "Lon": "77.0000",
+    }
+    built = _build_api_headers(captured_headers, loc_mum)
+    assert built == {
+        "content-type": "application/json",
+        "auth_key": "auth-123",
+        "app_client": "consumer_web",
+        "device_id": "dev-999",
+        "rn_bundle_version": "1001001",
+        "app_version": "3020000",
+        "web_app_version": "10080100",
+        "session_uuid": "sess-abc",
+        "access_token": "tok-xyz",
+        "lat": "19.1363",
+        "lon": "72.8277",
+    }
+    # Defaults content-type when absent
+    assert _build_api_headers({}, loc_del) == {
+        "content-type": "application/json",
+        "lat": "28.5677",
+        "lon": "77.2433",
+    }
+
+    # 2. Verify Turnstile solver removed and default delay lowered to 0.35s
+    scrapling_src = inspect.getsource(BlinkitConnector.search_many_scrapling)
+    assert "solve_cf_turnstile" not in scrapling_src
+    sig = inspect.signature(BlinkitConnector.search_many_scrapling)
+    assert sig.parameters["delay_seconds"].default == 0.35
+
+    # 3. Strict _blinkit_availability: Add-to-Cart only; Back soon / Notify / missing ATC = OOS
+    assert _blinkit_availability({"cta": {"text": "ADD"}, "inventory": 3}) == (True, "blinkit_atc")
+    assert _blinkit_availability({"cta": {"text": "Back soon"}, "inventory": 3}) == (False, "explicit_oos:cta")
+    assert _blinkit_availability({"cta": {"text": "Notify Me"}, "inventory": 3}) == (False, "explicit_oos:cta")
+    assert _blinkit_availability({"badge": {"text": "Notify"}, "cta": {"text": "ADD"}}) == (False, "explicit_oos:badge")
+    assert _blinkit_availability({"inventory": 0, "cta": {"text": "ADD"}}) == (False, "explicit_oos:inventory")
+
+    connector = BlinkitConnector(get_settings())
+
+    def _hw_payload(
+        items: list[tuple[str, str, str]],
+        *,
+        next_url: str | None = None,
+        postback_params: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        snippets = [
+            {
+                "data": {
+                    "identity": {"id": pid},
+                    "name": {"text": title},
+                    "normal_price": {"text": "₹179"},
+                    "cta": {"text": cta_text},
+                }
+            }
+            for pid, title, cta_text in items
+        ]
+        body: dict[str, Any] = {"response": {"snippets": snippets}}
+        if next_url is not None:
+            body["response"]["pagination"] = {"next_url": next_url}
+        if postback_params is not None:
+            body["postback_params"] = postback_params
+        return body
+
+    async def runner() -> None:
+        # 4. Multi-page pagination + postback_params forwarding (up to max_pages=4)
+        calls: list[tuple[str, dict[str, str], str]] = []
+        pages = [
+            _hw_payload(
+                [("101", "Hot Wheels Nissan Skyline", "ADD"), ("102", "Hot Wheels Supra", "Back soon")],
+                next_url="/v1/layout/search?offset=15&limit=15",
+                postback_params={"cursor": "c1", "offset": 15},
+            ),
+            _hw_payload(
+                [("103", "Hot Wheels Porsche 911", "Notify")],
+                next_url="https://blinkit.com/v1/layout/search?offset=30&limit=15",
+                postback_params=None,
+            ),
+            _hw_payload(
+                [("104", "Hot Wheels Twin Mill", "ADD")],
+                next_url=None,
+            ),
+        ]
+
+        async def multi_page_requester(url: str, hdrs: dict[str, str], body: str) -> dict[str, Any]:
+            idx = len(calls)
+            calls.append((url, hdrs, body))
+            return {"status": 200, "text": json.dumps(pages[idx])}
+
+        payloads, cf_blocked, err = await connector._poll_api_pages(
+            "hot wheels", loc_mum, built, '{"init":1}', multi_page_requester
+        )
+        assert err is None and cf_blocked is False
+        assert len(payloads) == 3
+        assert calls[0][0] == "https://blinkit.com/v1/layout/search?q=hot+wheels&search_type=type_to_search"
+        assert calls[0][2] == '{"init":1}'
+        assert calls[1][0] == "https://blinkit.com/v1/layout/search?offset=15&limit=15"
+        assert json.loads(calls[1][2]) == {"cursor": "c1", "offset": 15}
+        assert calls[2][0] == "https://blinkit.com/v1/layout/search?offset=30&limit=15"
+        assert calls[2][2] == "{}"
+
+        res, authoritative, build_err = connector._build_scrapling_results(
+            connector, loc_mum, payloads, [], cf_blocked=False, has_search_json=True
+        )
+        assert build_err is None and authoritative is True
+        by_id = {r.product_id: r for r in res}
+        assert by_id["101"].available is True
+        assert by_id["102"].available is False
+        assert by_id["103"].available is False
+        assert by_id["104"].available is True
+
+        # Cap at max_pages=4 even if next_url keeps returning
+        cap_calls = 0
+
+        async def capped_requester(url: str, hdrs: dict[str, str], body: str) -> dict[str, Any]:
+            nonlocal cap_calls
+            cap_calls += 1
+            return {
+                "status": 200,
+                "text": json.dumps(
+                    _hw_payload(
+                        [(str(200 + cap_calls), f"Hot Wheels Car {cap_calls}", "ADD")],
+                        next_url=f"/v1/layout/search?offset={cap_calls * 15}",
+                    )
+                ),
+            }
+
+        cap_payloads, cf_blocked, cap_err = await connector._poll_api_pages(
+            "hot wheels", loc_mum, built, "{}", capped_requester
+        )
+        assert cap_err is None and cf_blocked is False
+        assert cap_calls == 4 and len(cap_payloads) == 4
+
+        # 5. Early stop when page > 1 yields zero is_hot_wheels() matches
+        early_calls = 0
+
+        async def non_hw_page2_requester(url: str, hdrs: dict[str, str], body: str) -> dict[str, Any]:
+            nonlocal early_calls
+            early_calls += 1
+            if early_calls == 1:
+                p = _hw_payload(
+                    [("301", "Hot Wheels Dodge Charger", "ADD")],
+                    next_url="/v1/layout/search?offset=15",
+                )
+            else:
+                p = _hw_payload(
+                    [("302", "Barbie Fashion Doll", "ADD")],
+                    next_url="/v1/layout/search?offset=30",
+                )
+            return {"status": 200, "text": json.dumps(p)}
+
+        early_payloads, cf_blocked, early_err = await connector._poll_api_pages(
+            "hot wheels", loc_mum, built, "{}", non_hw_page2_requester
+        )
+        assert early_err is None and cf_blocked is False
+        assert early_calls == 2 and len(early_payloads) == 2
+
+        # 6. Non-2xx (403/429), HTML challenge text, and invalid JSON handling
+        for status_code in (403, 429):
+            p_fail, cf_flag, f_err = await connector._poll_api_pages(
+                "hot wheels",
+                loc_mum,
+                built,
+                "{}",
+                lambda u, h, b, sc=status_code: asyncio.sleep(0, result={"status": sc, "text": "denied"}),
+            )
+            assert p_fail == [] and cf_flag is True and f_err is not None and str(status_code) in f_err
+
+        p_html, cf_html, err_html = await connector._poll_api_pages(
+            "hot wheels",
+            loc_mum,
+            built,
+            "{}",
+            lambda u, h, b: asyncio.sleep(0, result={"status": 200, "text": "<!DOCTYPE html><title>Just a moment...</title>"}),
+        )
+        assert p_html == [] and cf_html is True and err_html is not None
+
+        p_bad, cf_bad, err_bad = await connector._poll_api_pages(
+            "hot wheels",
+            loc_mum,
+            built,
+            "{}",
+            lambda u, h, b: asyncio.sleep(0, result={"status": 200, "text": "{not-json"}),
+        )
+        assert p_bad == [] and cf_bad is False and err_bad is not None and "invalid JSON" in err_bad
+
+        # 7. End-to-end search_many_scrapling: captures POST template once, updates cookies, and aborts after consecutive_blocks >= 2
+        class DummyCamoufoxEngine:
+            @staticmethod
+            def _get_camoufox_options(self: Any) -> dict[str, Any]:
+                return {}
+
+        class DummyReq:
+            method = "POST"
+            url = "https://blinkit.com/v1/layout/search?q=hot%20wheels&search_type=type_to_search"
+            headers = {
+                "Content-Type": "application/json",
+                "Auth_Key": "live-key",
+                "Device_Id": "live-dev",
+                "Cookie": "secret=1",
+            }
+            post_data = '{"applied_filters":null}'
+
+        class DummyCtx:
+            def __init__(self) -> None:
+                self.cookie_updates: list[list[dict[str, Any]]] = []
+
+            async def set_geolocation(self, coords: dict[str, Any]) -> None:
+                pass
+
+            async def grant_permissions(self, perms: list[str]) -> None:
+                pass
+
+            async def add_cookies(self, cookies: list[dict[str, Any]]) -> None:
+                self.cookie_updates.append(cookies)
+
+        class DummyApiPage:
+            def __init__(self) -> None:
+                self._handlers: dict[str, Any] = {}
+                self.context = DummyCtx()
+                self.url = "https://blinkit.com/s/?q=hot%20wheels"
+                self.fetch_calls: list[dict[str, Any]] = []
+                self.reloads = 0
+
+            async def title(self) -> str:
+                return "Hot Wheels - Blinkit"
+
+            def on(self, event: str, handler: Any) -> None:
+                self._handlers[event] = handler
+
+            async def wait_for_timeout(self, ms: int) -> None:
+                pass
+
+            async def reload(self) -> None:
+                self.reloads += 1
+
+            async def evaluate(self, script: str, arg: Any = None) -> Any:
+                if "window.scrollTo" in script and "request" in self._handlers:
+                    await self._handlers["request"](DummyReq())
+                    return 100
+                if "fetch(url" in script and isinstance(arg, dict):
+                    self.fetch_calls.append(arg)
+                    lat = arg["headers"].get("lat")
+                    if lat == str(loc_mum.lat):
+                        return {
+                            "status": 200,
+                            "ok": True,
+                            "text": json.dumps(_hw_payload([("701", "Hot Wheels Batmobile", "ADD")])),
+                        }
+                    if lat == str(loc_del.lat):
+                        return {"status": 403, "ok": False, "text": "Forbidden"}
+                    return {"status": 429, "ok": False, "text": "Rate limited"}
+                return ""
+
+        api_page = DummyApiPage()
+
+        class DummyStealthyFetcher:
+            @staticmethod
+            async def async_fetch(url: str, **kwargs: Any) -> Any:
+                await kwargs["page_action"](api_page)
+                return types.SimpleNamespace(cookies={})
+
+        scrapling_mod = types.ModuleType("scrapling")
+        scrapling_mod.StealthyFetcher = DummyStealthyFetcher  # type: ignore[attr-defined]
+        engines_mod = types.ModuleType("scrapling.engines")
+        camo_mod = types.ModuleType("scrapling.engines.camo")
+        camo_mod.CamoufoxEngine = DummyCamoufoxEngine  # type: ignore[attr-defined]
+
+        saved_mods = {k: sys.modules.get(k) for k in ("scrapling", "scrapling.engines", "scrapling.engines.camo")}
+        sys.modules["scrapling"] = scrapling_mod
+        sys.modules["scrapling.engines"] = engines_mod
+        sys.modules["scrapling.engines.camo"] = camo_mod
+        try:
+            loc3 = Location(pincode="560003", lat=13.0031, lon=77.5643, city="Bengaluru")
+            loc4 = Location(pincode="411001", lat=18.5204, lon=73.8567, city="Pune")
+            batch = await connector.search_many_scrapling(
+                "hot wheels", [loc_mum, loc_del, loc3, loc4], delay_seconds=0.0
+            )
+        finally:
+            for k, v in saved_mods.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+
+        # No page.reload() needed when POST template was captured via initial scroll
+        assert api_page.reloads == 0
+        # 4th PIN (411001) skipped after consecutive_blocks >= 2 (403 on Delhi + 429 on Bengaluru)
+        assert len(api_page.fetch_calls) == 3
+        assert api_page.fetch_calls[0]["headers"]["auth_key"] == "live-key"
+        assert "cookie" not in api_page.fetch_calls[0]["headers"]
+        assert api_page.fetch_calls[0]["body"] == '{"applied_filters":null}'
+        assert {c["name"]: c["value"] for c in api_page.context.cookie_updates[0]} == {
+            "gr_1_lat": "19.1363",
+            "gr_1_lon": "72.8277",
+            "gr_1_locality": "Mumbai",
+        }
+        assert len(batch["400102"][0]) == 1 and batch["400102"][1] is True and batch["400102"][2] is None
+        assert batch["110024"][1] is False and "403" in (batch["110024"][2] or "")
+        assert batch["560003"][1] is False and "429" in (batch["560003"][2] or "")
+        assert batch["411001"] == ([], False, "blinkit: Cloudflare block abort")
+
+    asyncio.run(runner())
+
+

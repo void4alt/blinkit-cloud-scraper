@@ -12,11 +12,13 @@ session in a serviceable area (see README).
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import re
 import sys
 import uuid
-from typing import Any, Iterator
+from typing import Any, Awaitable, Callable, Iterator, Mapping
+from urllib.parse import urlparse
 
 from config import Settings
 from platforms.base import Location, PlatformConnector, ProductResult, ScanContext
@@ -347,6 +349,39 @@ def _html_card_available(card_el: Any) -> bool:
         if _HTML_EXACT_ADD_RE.fullmatch(el_text):
             return True
     return False
+
+
+_BLINKIT_API_HEADER_ALLOWLIST = frozenset({
+    "content-type",
+    "auth_key",
+    "app_client",
+    "device_id",
+    "rn_bundle_version",
+    "app_version",
+    "web_app_version",
+    "session_uuid",
+    "access_token",
+})
+
+
+def _build_api_headers(
+    captured_headers: Mapping[str, str] | None,
+    location: Location,
+) -> dict[str, str]:
+    """Filter captured Blinkit headers to allowlisted keys and apply location coords."""
+    headers: dict[str, str] = {}
+    if captured_headers:
+        for k, v in captured_headers.items():
+            key_low = str(k).strip().lower()
+            if key_low in _BLINKIT_API_HEADER_ALLOWLIST and v is not None:
+                val = str(v).strip()
+                if val:
+                    headers[key_low] = val
+    headers.setdefault("content-type", "application/json")
+    if location.has_coords:
+        headers["lat"] = str(location.lat)
+        headers["lon"] = str(location.lon)
+    return headers
 
 
 class BlinkitConnector(PlatformConnector):
@@ -701,12 +736,107 @@ class BlinkitConnector(PlatformConnector):
             )
         return results, False, None
 
+    _build_api_headers = staticmethod(_build_api_headers)
+
+    async def _poll_api_pages(
+        self,
+        query: str,
+        location: Location,
+        headers: dict[str, str],
+        post_data: str | None,
+        requester: Callable[[str, dict[str, str], str], Awaitable[dict[str, Any]]],
+        *,
+        max_pages: int = 4,
+    ) -> tuple[list[Any], bool, str | None]:
+        """Poll Blinkit /v1/layout/search pages via an async requester."""
+        from scanner.product_matcher import is_hot_wheels
+
+        current_url = f"{BASE}/v1/layout/search?q={url_query(query)}&search_type=type_to_search"
+        current_body = post_data if (post_data is not None and post_data != "") else "{}"
+        payloads: list[Any] = []
+
+        for page_num in range(1, max_pages + 1):
+            resp = await requester(current_url, headers, current_body)
+            if not isinstance(resp, dict):
+                return [], False, "blinkit: invalid API response"
+
+            try:
+                status = int(resp.get("status", 0))
+            except (TypeError, ValueError):
+                status = 0
+
+            raw_text = resp.get("text")
+            text_str = raw_text if isinstance(raw_text, str) else ""
+            text_low = text_str.strip().lower()
+            is_challenge = (
+                "just a moment" in text_low
+                or "attention required" in text_low
+                or "you have been blocked" in text_low
+                or "cf-browser-verification" in text_low
+                or text_low.startswith("<!doctype")
+                or text_low.startswith("<html")
+            )
+            if status in (403, 429) or is_challenge:
+                return [], True, f"blinkit: HTTP {status or 'challenge'} Cloudflare/rate-limit block"
+            if not (200 <= status < 300):
+                detail = resp.get("error")
+                suffix = f" ({detail})" if status == 0 and detail else ""
+                return [], False, f"blinkit: HTTP {status} API error{suffix}"
+
+            if "json" in resp and resp["json"] is not None:
+                payload = resp["json"]
+            else:
+                try:
+                    payload = json.loads(text_str)
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    return [], False, "blinkit: invalid JSON response"
+
+            if not isinstance(payload, dict):
+                return [], False, "blinkit: invalid JSON payload"
+
+            payloads.append(payload)
+
+            page_items = list(self._parse(payload, location))
+            if page_num > 1 and not any(is_hot_wheels(item.title) for item in page_items):
+                break
+
+            resp_obj = payload.get("response") if isinstance(payload.get("response"), dict) else payload
+            pagination = resp_obj.get("pagination") if isinstance(resp_obj, dict) else None
+            raw_next = pagination.get("next_url") if isinstance(pagination, dict) else None
+            if not raw_next or page_num >= max_pages:
+                break
+
+            next_str = str(raw_next).strip()
+            resolved_next = absolute_url(next_str, BASE)
+            if resolved_next is None and not next_str.startswith(("http://", "https://", "//", "/")):
+                resolved_next = f"{BASE}/{next_str.lstrip('/')}"
+            if not resolved_next:
+                break
+            parsed_next = urlparse(resolved_next)
+            if (
+                parsed_next.scheme not in {"http", "https"}
+                or not parsed_next.netloc.endswith("blinkit.com")
+                or resolved_next == current_url
+            ):
+                break
+
+            postback_params = payload.get("postback_params")
+            if postback_params is None and isinstance(resp_obj, dict):
+                postback_params = resp_obj.get("postback_params")
+            if postback_params is None and isinstance(pagination, dict):
+                postback_params = pagination.get("postback_params")
+
+            current_body = json.dumps(postback_params or {})
+            current_url = resolved_next
+
+        return payloads, False, None
+
     async def search_many_scrapling(
         self,
         query: str,
         locations: Sequence[Location],
         *,
-        delay_seconds: float = 1.2,
+        delay_seconds: float = 0.35,
     ) -> dict[str, tuple[list[ProductResult], bool, str | None]]:
         if not locations:
             return {}
@@ -728,40 +858,10 @@ class BlinkitConnector(PlatformConnector):
         except Exception:
             pass
 
-        import json
-
         outcomes: dict[str, tuple[list[ProductResult], bool, str | None]] = {}
         captured_payloads: list[Any] = []
         has_search_json = False
-
-        async def solve_cf_turnstile(page: Any) -> bool:
-            try:
-                for idx, f in enumerate(page.frames):
-                    for sel in ['input[type="checkbox"]', '.ctp-checkbox-label', 'span.mark', '#challenge-stage', 'div.cb-c']:
-                        loc = f.locator(sel)
-                        if await loc.count() > 0:
-                            print(f"🎯 Found {sel} in frame {idx} (url={f.url})! Clicking...")
-                            try:
-                                await loc.first.click(timeout=3000)
-                                print("Clicked Turnstile checkbox!")
-                                return True
-                            except Exception as e:
-                                print(f"Click failed on {sel}: {e}")
-
-                for iframe in await page.locator('iframe').all():
-                    try:
-                        box = await iframe.bounding_box()
-                        if box and box['width'] > 50 and box['height'] > 25:
-                            click_x = box["x"] + min(28, box["width"] / 4)
-                            click_y = box["y"] + box["height"] / 2
-                            print(f"🎯 Clicking Turnstile iframe bounding box at ({click_x:.1f}, {click_y:.1f})...")
-                            await page.mouse.click(click_x, click_y)
-                            return True
-                    except Exception:
-                        pass
-            except Exception as exc:
-                print(f"Turnstile solve exception: {exc}")
-            return False
+        api_template: dict[str, Any] | None = None
 
         async def is_blocked_page(page: Any) -> tuple[bool, bool]:
             """Return (is_challenge, is_hard_block)."""
@@ -776,22 +876,73 @@ class BlinkitConnector(PlatformConnector):
                 pass
             return False, False
 
-        async def clear_initial_challenge(page: Any) -> bool:
-            for attempt in range(15):
-                is_chal, hard_block = await is_blocked_page(page)
-                if not is_chal:
-                    return True
-                if hard_block:
-                    print("❌ Cloudflare IP block detected on Blinkit; aborting fast.")
-                    return False
-                print(f"⏳ Waiting for Cloudflare challenge to solve ({attempt+1}/15)...")
-                await solve_cf_turnstile(page)
-                await page.wait_for_timeout(1500)
-            is_chal, _ = await is_blocked_page(page)
-            if is_chal:
-                print(f"❌ Cloudflare challenge not cleared: title={await page.title()}")
-                return False
-            return True
+        async def apply_location(page: Any, location: Location) -> None:
+            if not location.has_coords:
+                return
+            try:
+                await page.context.set_geolocation({"latitude": location.lat, "longitude": location.lon})
+                await page.context.grant_permissions(["geolocation"])
+            except Exception:
+                pass
+
+            loc_data = json.dumps({
+                "coords": {
+                    "isDefault": False,
+                    "lat": location.lat,
+                    "lon": location.lon,
+                    "locality": location.city or "India",
+                    "cityName": location.city or "India",
+                }
+            })
+            try:
+                await page.evaluate('(data) => { localStorage.setItem("location", data); }', loc_data)
+            except Exception:
+                pass
+
+            cookies = [
+                {"name": "gr_1_lat", "value": str(location.lat), "domain": ".blinkit.com", "path": "/"},
+                {"name": "gr_1_lon", "value": str(location.lon), "domain": ".blinkit.com", "path": "/"},
+                {"name": "gr_1_locality", "value": location.city or "India", "domain": ".blinkit.com", "path": "/"},
+            ]
+            await page.context.add_cookies(cookies)
+
+        async def on_request(req: Any) -> None:
+            nonlocal api_template
+            if api_template is not None:
+                return
+            method = str(getattr(req, "method", "") or "").upper()
+            req_url = str(getattr(req, "url", "") or "")
+            if method != "POST" or "/v1/layout/search" not in req_url:
+                return
+
+            raw_headers: dict[str, str] = {}
+            all_headers = getattr(req, "all_headers", None)
+            if callable(all_headers):
+                try:
+                    maybe = all_headers()
+                    raw_headers = await maybe if asyncio.iscoroutine(maybe) else maybe
+                except Exception:
+                    raw_headers = {}
+            if not raw_headers:
+                hdrs = getattr(req, "headers", None)
+                if isinstance(hdrs, dict):
+                    raw_headers = dict(hdrs)
+
+            raw_post_data = getattr(req, "post_data", None)
+            is_paginated = "offset=" in req_url or "page_index=" in req_url
+            if is_paginated:
+                post_data = "{}"
+            elif isinstance(raw_post_data, str):
+                post_data = raw_post_data
+            elif raw_post_data is not None:
+                post_data = json.dumps(raw_post_data)
+            else:
+                post_data = "{}"
+
+            api_template = {
+                "headers": {str(k).lower(): str(v) for k, v in raw_headers.items() if v is not None},
+                "post_data": post_data,
+            }
 
         async def on_response(res: Any) -> None:
             nonlocal has_search_json
@@ -810,12 +961,33 @@ class BlinkitConnector(PlatformConnector):
 
         async def extract_all(page: Any) -> Any:
             nonlocal has_search_json
-            if not await clear_initial_challenge(page):
+            is_chal, hard_block = await is_blocked_page(page)
+            if is_chal:
+                if hard_block:
+                    print("❌ Cloudflare IP block detected on Blinkit; aborting fast.")
+                else:
+                    print(f"❌ Cloudflare challenge detected on Blinkit: title={await page.title()}")
                 for loc in locations:
                     outcomes[loc.pincode] = ([], False, "blinkit: Cloudflare challenge or empty response")
                 return page
 
+            page.on("request", on_request)
             page.on("response", on_response)
+
+            for _ in range(8):
+                if api_template is not None:
+                    break
+                await page.wait_for_timeout(200)
+            if api_template is None:
+                try:
+                    await page.evaluate("() => { window.scrollTo(0, document.body ? document.body.scrollHeight : 0); }")
+                    for _ in range(6):
+                        if api_template is not None:
+                            break
+                        await page.wait_for_timeout(200)
+                except Exception:
+                    pass
+
             consecutive_blocks = 0
 
             for idx, location in enumerate(locations):
@@ -823,197 +995,216 @@ class BlinkitConnector(PlatformConnector):
                     outcomes[location.pincode] = ([], False, "blinkit: Cloudflare block abort")
                     continue
 
-                if location.has_coords:
-                    try:
-                        await page.context.set_geolocation({"latitude": location.lat, "longitude": location.lon})
-                        await page.context.grant_permissions(["geolocation"])
-                    except Exception:
-                        pass
+                await apply_location(page, location)
 
-                    loc_data = json.dumps({
-                        "coords": {
-                            "isDefault": False,
-                            "lat": location.lat,
-                            "lon": location.lon,
-                            "locality": location.city or "India",
-                            "cityName": location.city or "India",
-                        }
-                    })
-                    try:
-                        await page.evaluate('(data) => { localStorage.setItem("location", data); }', loc_data)
-                    except Exception:
-                        pass
+                if api_template is not None:
+                    api_headers = _build_api_headers(api_template.get("headers"), location)
 
-                    cookies = [
-                        {"name": "gr_1_lat", "value": str(location.lat), "domain": ".blinkit.com", "path": "/"},
-                        {"name": "gr_1_lon", "value": str(location.lon), "domain": ".blinkit.com", "path": "/"},
-                        {"name": "gr_1_locality", "value": location.city or "India", "domain": ".blinkit.com", "path": "/"},
-                    ]
-                    await page.context.add_cookies(cookies)
+                    async def page_requester(
+                        req_url: str,
+                        req_headers: dict[str, str],
+                        req_body: str,
+                    ) -> dict[str, Any]:
+                        return await page.evaluate(
+                            """async ({ url, headers, body }) => {
+                                try {
+                                    const res = await fetch(url, {
+                                        method: 'POST',
+                                        credentials: 'include',
+                                        headers,
+                                        body,
+                                    });
+                                    const text = await res.text();
+                                    return { status: res.status, ok: res.ok, text };
+                                } catch (err) {
+                                    return { status: 0, ok: false, text: '', error: String(err) };
+                                }
+                            }""",
+                            {"url": req_url, "headers": req_headers, "body": req_body},
+                        )
 
-                captured_payloads.clear()
-                has_search_json = False
-                await page.reload()
+                    payloads, cf_blocked, api_err = await self._poll_api_pages(
+                        query,
+                        location,
+                        api_headers,
+                        api_template.get("post_data"),
+                        page_requester,
+                    )
+                    if api_err is not None:
+                        outcomes[location.pincode] = ([], False, api_err)
+                        if cf_blocked:
+                            consecutive_blocks += 1
+                    else:
+                        outcomes[location.pincode] = self._build_scrapling_results(
+                            self,
+                            location,
+                            payloads,
+                            [],
+                            cf_blocked=False,
+                            has_search_json=True,
+                        )
+                        consecutive_blocks = 0
+                else:
+                    captured_payloads.clear()
+                    has_search_json = False
+                    await page.reload()
 
-                is_chal, hard_block = await is_blocked_page(page)
-                if is_chal:
-                    if hard_block or not await clear_initial_challenge(page):
+                    is_chal_reload, _ = await is_blocked_page(page)
+                    if is_chal_reload:
                         consecutive_blocks += 1
                         outcomes[location.pincode] = ([], False, "blinkit: Cloudflare challenge or empty response")
                         continue
 
-                try:
-                    await page.wait_for_selector('div.tw-line-clamp-2', timeout=6000)
-                except Exception:
-                    pass
+                    try:
+                        await page.wait_for_selector('div.tw-line-clamp-2', timeout=6000)
+                    except Exception:
+                        pass
 
-                is_chal_after, hard_block_after = await is_blocked_page(page)
-                if is_chal_after:
-                    if hard_block_after or not await clear_initial_challenge(page):
+                    is_chal_after, _ = await is_blocked_page(page)
+                    if is_chal_after:
                         consecutive_blocks += 1
                         outcomes[location.pincode] = ([], False, "blinkit: Cloudflare challenge or empty response")
                         continue
 
-                try:
-                    prev_height = await page.evaluate("() => (document.body ? document.body.scrollHeight : 0)")
-                except Exception:
-                    prev_height = 0
-                for _ in range(3):
                     try:
-                        await page.evaluate("() => { window.scrollTo(0, document.body.scrollHeight); }")
-                        await page.wait_for_timeout(600)
-                        new_height = await page.evaluate("() => (document.body ? document.body.scrollHeight : 0)")
-                        if new_height <= prev_height:
+                        prev_height = await page.evaluate("() => (document.body ? document.body.scrollHeight : 0)")
+                    except Exception:
+                        prev_height = 0
+                    for _ in range(3):
+                        try:
+                            await page.evaluate("() => { window.scrollTo(0, document.body.scrollHeight); }")
+                            await page.wait_for_timeout(600)
+                            new_height = await page.evaluate("() => (document.body ? document.body.scrollHeight : 0)")
+                            if new_height <= prev_height:
+                                break
+                            prev_height = new_height
+                        except Exception:
                             break
-                        prev_height = new_height
-                    except Exception:
-                        break
 
-                raw_items: list[dict[str, Any]] = []
-                if not captured_payloads or not has_search_json:
-                    data = await page.evaluate(
-                        """() => {
-                            const titles = Array.from(document.querySelectorAll('div.tw-line-clamp-2'));
-                            const list = [];
-                            const seen = new Set();
-                            for (const t of titles) {
-                                const title = (t.innerText || '').trim();
-                                if (!title || seen.has(title)) continue;
-                                seen.add(title);
+                    raw_items: list[dict[str, Any]] = []
+                    if not captured_payloads or not has_search_json:
+                        data = await page.evaluate(
+                            """() => {
+                                const titles = Array.from(document.querySelectorAll('div.tw-line-clamp-2'));
+                                const list = [];
+                                const seen = new Set();
+                                for (const t of titles) {
+                                    const title = (t.innerText || '').trim();
+                                    if (!title || seen.has(title)) continue;
+                                    seen.add(title);
 
-                                let prid = null;
-                                let pridEl = null;
-                                let cur = t.parentElement;
-                                while (cur && cur !== document.body) {
-                                    const cid = (cur.getAttribute('id') || '').trim();
-                                    if (/^\\d+$/.test(cid)) {
-                                        prid = cid;
-                                        pridEl = cur;
-                                        break;
-                                    }
-                                    if (!pridEl && cur.tagName === 'A') {
-                                        const href = cur.getAttribute('href') || '';
-                                        const hm = href.match(/\\/prid\\/(\\d+)/);
-                                        if (hm) {
-                                            prid = hm[1];
+                                    let prid = null;
+                                    let pridEl = null;
+                                    let cur = t.parentElement;
+                                    while (cur && cur !== document.body) {
+                                        const cid = (cur.getAttribute('id') || '').trim();
+                                        if (/^\\d+$/.test(cid)) {
+                                            prid = cid;
                                             pridEl = cur;
                                             break;
                                         }
-                                    }
-                                    cur = cur.parentElement;
-                                }
-
-                                let card = pridEl || t.parentElement;
-                                while (
-                                    card &&
-                                    card.parentElement &&
-                                    card.parentElement !== document.body &&
-                                    !card.innerText.includes('₹') &&
-                                    card.parentElement.querySelectorAll('div.tw-line-clamp-2').length <= 1
-                                ) {
-                                    card = card.parentElement;
-                                }
-                                if (!prid && card) {
-                                    const link = card.querySelector('a[href*="/prid/"]');
-                                    if (link) {
-                                        const hm = (link.getAttribute('href') || '').match(/\\/prid\\/(\\d+)/);
-                                        if (hm) prid = hm[1];
-                                    }
-                                }
-
-                                const text = card ? (card.innerText || '') : '';
-                                const m = text.match(/₹\\s*([0-9,]+(?:\\.[0-9]{1,2})?)/);
-                                const parsedPrice = m ? parseFloat(m[1].replace(/,/g, '')) : null;
-                                const price = (parsedPrice !== null && !Number.isNaN(parsedPrice) && parsedPrice > 0) ? parsedPrice : null;
-
-                                let img = null;
-                                if (card) {
-                                    const imgs = Array.from(card.querySelectorAll('img')).map(i => i.src);
-                                    const prodImg = imgs.find(s => s && !s.includes('eta-icons'));
-                                    img = prodImg || (imgs.length ? imgs[0] : null);
-                                }
-                                const isOOS = /out of stock|sold out|coming soon|back soon|currently unavailable|unavailable|notify me|\\bnotify\\b|restocking/i.test(text);
-                                let hasAdd = false;
-                                let ctaText = '';
-                                if (card && !isOOS) {
-                                    const isDisabled = (el) => !!(
-                                        el.disabled ||
-                                        el.hasAttribute('disabled') ||
-                                        (el.getAttribute('aria-disabled') || '').toLowerCase() === 'true' ||
-                                        el.closest('[disabled], [aria-disabled="true"], button:disabled')
-                                    );
-                                    const btns = Array.from(card.querySelectorAll('button, [role="button"]'));
-                                    for (const el of btns) {
-                                        if (isDisabled(el)) continue;
-                                        const t = (el.innerText || el.textContent || '').trim();
-                                        if (!t) continue;
-                                        if (/out of stock|sold out|coming soon|back soon|currently unavailable|unavailable|notify|restocking/i.test(t)) {
-                                            ctaText = t;
-                                            hasAdd = false;
-                                            break;
+                                        if (!pridEl && cur.tagName === 'A') {
+                                            const href = cur.getAttribute('href') || '';
+                                            const hm = href.match(/\\/prid\\/(\\d+)/);
+                                            if (hm) {
+                                                prid = hm[1];
+                                                pridEl = cur;
+                                                break;
+                                            }
                                         }
-                                        if (t.length <= 24 && /\\bADD\\b/i.test(t)) {
-                                            ctaText = t;
-                                            hasAdd = true;
-                                            break;
+                                        cur = cur.parentElement;
+                                    }
+
+                                    let card = pridEl || t.parentElement;
+                                    while (
+                                        card &&
+                                        card.parentElement &&
+                                        card.parentElement !== document.body &&
+                                        !card.innerText.includes('₹') &&
+                                        card.parentElement.querySelectorAll('div.tw-line-clamp-2').length <= 1
+                                    ) {
+                                        card = card.parentElement;
+                                    }
+                                    if (!prid && card) {
+                                        const link = card.querySelector('a[href*="/prid/"]');
+                                        if (link) {
+                                            const hm = (link.getAttribute('href') || '').match(/\\/prid\\/(\\d+)/);
+                                            if (hm) prid = hm[1];
                                         }
                                     }
-                                    if (!hasAdd && !ctaText) {
-                                        const leaves = Array.from(card.querySelectorAll('div, span'));
-                                        for (const el of leaves) {
-                                            if (isDisabled(el) || el.querySelector('div, button')) continue;
+
+                                    const text = card ? (card.innerText || '') : '';
+                                    const m = text.match(/₹\\s*([0-9,]+(?:\\.[0-9]{1,2})?)/);
+                                    const parsedPrice = m ? parseFloat(m[1].replace(/,/g, '')) : null;
+                                    const price = (parsedPrice !== null && !Number.isNaN(parsedPrice) && parsedPrice > 0) ? parsedPrice : null;
+
+                                    let img = null;
+                                    if (card) {
+                                        const imgs = Array.from(card.querySelectorAll('img')).map(i => i.src);
+                                        const prodImg = imgs.find(s => s && !s.includes('eta-icons'));
+                                        img = prodImg || (imgs.length ? imgs[0] : null);
+                                    }
+                                    const isOOS = /out of stock|sold out|coming soon|back soon|currently unavailable|unavailable|notify me|\\bnotify\\b|restocking/i.test(text);
+                                    let hasAdd = false;
+                                    let ctaText = '';
+                                    if (card && !isOOS) {
+                                        const isDisabled = (el) => !!(
+                                            el.disabled ||
+                                            el.hasAttribute('disabled') ||
+                                            (el.getAttribute('aria-disabled') || '').toLowerCase() === 'true' ||
+                                            el.closest('[disabled], [aria-disabled="true"], button:disabled')
+                                        );
+                                        const btns = Array.from(card.querySelectorAll('button, [role="button"]'));
+                                        for (const el of btns) {
+                                            if (isDisabled(el)) continue;
                                             const t = (el.innerText || el.textContent || '').trim();
-                                            if (/^(?:ADD|ADD\\s+TO\\s+CART)(?:\\s*\\+)?$/i.test(t)) {
+                                            if (!t) continue;
+                                            if (/out of stock|sold out|coming soon|back soon|currently unavailable|unavailable|notify|restocking/i.test(t)) {
+                                                ctaText = t;
+                                                hasAdd = false;
+                                                break;
+                                            }
+                                            if (t.length <= 24 && /\\bADD\\b/i.test(t)) {
                                                 ctaText = t;
                                                 hasAdd = true;
                                                 break;
                                             }
                                         }
+                                        if (!hasAdd && !ctaText) {
+                                            const leaves = Array.from(card.querySelectorAll('div, span'));
+                                            for (const el of leaves) {
+                                                if (isDisabled(el) || el.querySelector('div, button')) continue;
+                                                const t = (el.innerText || el.textContent || '').trim();
+                                                if (/^(?:ADD|ADD\\s+TO\\s+CART)(?:\\s*\\+)?$/i.test(t)) {
+                                                    ctaText = t;
+                                                    hasAdd = true;
+                                                    break;
+                                                }
+                                            }
+                                        }
                                     }
+                                    const avail = !isOOS && hasAdd;
+
+                                    list.push({ prid: prid, title: title, price: price, available: avail, cta_text: ctaText, image: img });
                                 }
-                                const avail = !isOOS && hasAdd;
+                                return list;
+                            }"""
+                        )
+                        if data and isinstance(data, list):
+                            raw_items.extend(data)
 
-                                list.push({ prid: prid, title: title, price: price, available: avail, cta_text: ctaText, image: img });
-                            }
-                            return list;
-                        }"""
+                    title_str = await page.title()
+                    print(f"DEBUG [{location.pincode}]: url={page.url}, title={title_str}, captured={len(captured_payloads)}, dom_items={len(raw_items)}")
+                    outcomes[location.pincode] = self._build_scrapling_results(
+                        self,
+                        location,
+                        list(captured_payloads),
+                        raw_items,
+                        cf_blocked=False,
+                        has_search_json=has_search_json,
                     )
-                    if data and isinstance(data, list):
-                        raw_items.extend(data)
-
-                title_str = await page.title()
-                print(f"DEBUG [{location.pincode}]: url={page.url}, title={title_str}, captured={len(captured_payloads)}, dom_items={len(raw_items)}")
-                res_tuple = self._build_scrapling_results(
-                    self,
-                    location,
-                    list(captured_payloads),
-                    raw_items,
-                    cf_blocked=False,
-                    has_search_json=has_search_json,
-                )
-                outcomes[location.pincode] = res_tuple
-                # Empty/unserviceable PINs (with normal Blinkit page title) must NOT abort remaining PINs.
-                consecutive_blocks = 0
+                    # Empty/unserviceable PINs (with normal Blinkit page title) must NOT abort remaining PINs.
+                    consecutive_blocks = 0
 
                 if delay_seconds > 0 and idx < len(locations) - 1:
                     await asyncio.sleep(delay_seconds)
