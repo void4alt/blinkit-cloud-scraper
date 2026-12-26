@@ -15,6 +15,7 @@ import asyncio
 import json
 import os
 import re
+import secrets
 import sys
 import uuid
 from typing import Any, Awaitable, Callable, Iterator, Mapping
@@ -755,13 +756,16 @@ class BlinkitConnector(PlatformConnector):
 
         current_url = f"{BASE}/v1/layout/search?q={url_query(query)}&search_type=type_to_search"
         current_body = post_data if (post_data is not None and post_data != "") else "{}"
+        req_headers = dict(headers)
         payloads: list[Any] = []
 
         for page_num in range(1, max_pages + 1):
-            resp = await requester(current_url, headers, current_body)
+            resp = await requester(current_url, req_headers, current_body)
             if isinstance(resp, dict) and resp.get("status") == 429 and rate_limit_backoff > 0:
                 await asyncio.sleep(rate_limit_backoff)
-                resp = await requester(current_url, headers, current_body)
+                req_headers["session_uuid"] = str(uuid.uuid4())
+                req_headers["device_id"] = secrets.token_hex(8)
+                resp = await requester(current_url, req_headers, current_body)
             if not isinstance(resp, dict):
                 return [], False, "blinkit: invalid API response"
 
@@ -845,19 +849,24 @@ class BlinkitConnector(PlatformConnector):
         query: str,
         locations: Sequence[Location],
         *,
-        delay_seconds: float = 0.6,
-        batch_size: int = 9,
+        delay_seconds: float = 0.55,
+        batch_size: int = 0,
+        rotate_every: int = 6,
     ) -> dict[str, tuple[list[ProductResult], bool, str | None]]:
         if not locations:
             return {}
         locs = list(locations)
-        chunk_len = max(1, int(batch_size or len(locs)))
-        if len(locs) > chunk_len:
+        chunk_len = int(batch_size or 0)
+        if chunk_len > 0 and len(locs) > chunk_len:
             all_outcomes: dict[str, tuple[list[ProductResult], bool, str | None]] = {}
             for start in range(0, len(locs), chunk_len):
                 chunk = locs[start : start + chunk_len]
                 chunk_res = await self.search_many_scrapling(
-                    query, chunk, delay_seconds=delay_seconds, batch_size=chunk_len
+                    query,
+                    chunk,
+                    delay_seconds=delay_seconds,
+                    batch_size=0,
+                    rotate_every=rotate_every,
                 )
                 all_outcomes.update(chunk_res)
                 # Fast-abort remaining chunks only if the initial browser load itself hit Cloudflare challenge
@@ -1029,6 +1038,8 @@ class BlinkitConnector(PlatformConnector):
                     pass
 
             consecutive_blocks = 0
+            rot_sid: str | None = None
+            rot_dev: str | None = None
 
             for idx, location in enumerate(locations):
                 if consecutive_blocks >= 2:
@@ -1038,7 +1049,14 @@ class BlinkitConnector(PlatformConnector):
                 await apply_location(page, location)
 
                 if api_template is not None:
+                    if rotate_every > 0 and idx > 0 and idx % rotate_every == 0:
+                        rot_sid = str(uuid.uuid4())
+                        rot_dev = secrets.token_hex(8)
                     api_headers = _build_api_headers(api_template.get("headers"), location)
+                    if rot_sid:
+                        api_headers["session_uuid"] = rot_sid
+                    if rot_dev:
+                        api_headers["device_id"] = rot_dev
 
                     async def page_requester(
                         req_url: str,

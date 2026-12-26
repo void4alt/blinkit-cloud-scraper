@@ -4530,12 +4530,13 @@ def test_blinkit_api_headers_pagination_and_failures() -> None:
         "lon": "77.2433",
     }
 
-    # 2. Verify Turnstile solver removed and paced default delay (0.6s) + 9-PIN batch size
+    # 2. Verify Turnstile solver removed, paced default delay (0.55s), single-session default, rotate_every=6
     scrapling_src = inspect.getsource(BlinkitConnector.search_many_scrapling)
     assert "solve_cf_turnstile" not in scrapling_src
     sig = inspect.signature(BlinkitConnector.search_many_scrapling)
-    assert sig.parameters["delay_seconds"].default == 0.6
-    assert sig.parameters["batch_size"].default == 9
+    assert sig.parameters["delay_seconds"].default == 0.55
+    assert sig.parameters["batch_size"].default == 0
+    assert sig.parameters["rotate_every"].default == 6
 
     # 3. Strict _blinkit_availability: Add-to-Cart only; Back soon / Notify / missing ATC = OOS
     assert _blinkit_availability({"cta": {"text": "ADD"}, "inventory": 3}) == (True, "blinkit_atc")
@@ -5034,6 +5035,72 @@ def test_blinkit_sync_db_guard_notification_retry_and_error_handling(
         assert "429" in (chunked_out["400102"][2] or "")
         assert "429" in (chunked_out["110024"][2] or "")
         assert len(chunked_out["560003"][0]) == 1 and chunked_out["560003"][2] is None
+
+        # Verify single-browser rotate_every=2 rotates session_uuid + device_id across PINs
+        rot_calls: list[dict[str, str]] = []
+
+        class RotatePage(FakePage):
+            async def evaluate(self, script: str, arg: Any = None) -> Any:
+                if "window.scrollTo" in script:
+                    for h in self._req_handlers:
+                        await h(types.SimpleNamespace(
+                            method="POST",
+                            url="https://blinkit.com/v1/layout/search?q=hot+wheels",
+                            headers={"auth_key": "k", "session_uuid": "orig-sid", "device_id": "orig-dev"},
+                            post_data="{}",
+                        ))
+                    return 500
+                if "fetch(url" in script:
+                    rot_calls.append(dict(arg["headers"]))
+                    return {"status": 200, "ok": True, "text": json.dumps(payload)}
+                return ""
+
+        rot_fetches = {"count": 0}
+
+        class RotateStealthyFetcher:
+            @staticmethod
+            async def async_fetch(url: str, **kwargs: Any) -> Any:
+                rot_fetches["count"] += 1
+                await kwargs["page_action"](RotatePage())
+                return types.SimpleNamespace(cookies={})
+
+        scrapling_mod3 = types.ModuleType("scrapling")
+        scrapling_mod3.StealthyFetcher = RotateStealthyFetcher  # type: ignore[attr-defined]
+        sys.modules["scrapling"] = scrapling_mod3
+        sys.modules["scrapling.engines"] = engines_mod
+        sys.modules["scrapling.engines.camo"] = camo_mod
+        try:
+            rot_out = await connector.search_many_scrapling(
+                "hot wheels", chunk_locs, delay_seconds=0.0, rotate_every=2
+            )
+        finally:
+            for k, v in saved_mods.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+
+        assert rot_fetches["count"] == 1
+        assert len(rot_calls) == 3
+        assert rot_calls[0]["session_uuid"] == "orig-sid"
+        assert rot_calls[1]["session_uuid"] == "orig-sid"
+        assert rot_calls[2]["session_uuid"] != "orig-sid"
+        assert rot_calls[2]["device_id"] != "orig-dev"
+        assert all(rot_out[p][2] is None for p in ("400102", "110024", "560003"))
+
+        # Verify repaired Indian pincode overrides resolve locally without network calls
+        from utils.pincode import PincodeResolver
+
+        pc_db = Database(tmp_path / "pc.db")
+        await pc_db.connect()
+        try:
+            async with httpx.AsyncClient() as client:
+                resolver = PincodeResolver(pc_db, make_settings(tmp_path), client)
+                for fixed_pin in ("400007", "400035", "600027", "700055"):
+                    loc_res = await resolver.resolve(fixed_pin)
+                    assert loc_res.has_coords is True and loc_res.city is not None
+        finally:
+            await pc_db.close()
 
     asyncio.run(runner())
 

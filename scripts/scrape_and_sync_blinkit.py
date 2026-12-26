@@ -142,8 +142,10 @@ async def _run_sync_once():
     settings = replace(get_settings(), blinkit_use_scrapling=True)
     connector = BlinkitConnector(settings)
     
-    # Resolver
-    db = Database(":memory:")
+    # Resolver (persisted cache skips repeated Nominatim lookups across cycles)
+    cache_db_path = REPO_ROOT / "data" / "blinkit_pincode_cache.db"
+    cache_db_path.parent.mkdir(parents=True, exist_ok=True)
+    db = Database(cache_db_path)
     await db.connect()
     import httpx
     scraped_data: list[dict[str, Any]] = []
